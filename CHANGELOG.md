@@ -1,3 +1,7 @@
+## v0.16.26-beta - Leaderboard pagination and layout
+
+- Boss leaderboards show up to 20 results with previous/next navigation and a page counter. Damage and ticket counts are aligned while scroll links stay clickable.
+
 ## v0.16.25-beta - Cross-server boss-ticket updates
 
 - A newly observed Top 10 battle log updates the player's existing tracked ticket counts across servers, even if the source server has no ticket entry for that player.

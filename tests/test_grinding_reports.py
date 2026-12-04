@@ -7,6 +7,7 @@ import time
 
 from cogs.boss_generator import BossLeaderboardView, BossGenerator
 from cogs.grinding_report import GrindingReports, GrindingStore, HUNT_XP_LINE, boss_rewards, pet_xp, render_report
+from cogs.ticket_tracker import TicketTracker
 
 
 SPIDER = "<:gspider:100000000000001>"
@@ -74,13 +75,43 @@ class GrindingReportsTests(unittest.TestCase):
 
 class BossMenuTests(unittest.IsolatedAsyncioTestCase):
     async def test_separate_menu_and_compact_server_board(self):
-        tracker = SimpleNamespace(damage_leaderboard=AsyncMock(return_value=["#1 · 3 🎟️ · [📜](https://example.com)"]))
-        cog = SimpleNamespace(bot=SimpleNamespace(get_cog=lambda _: tracker))
+        tracker = SimpleNamespace(damage_leaderboard=AsyncMock(return_value=[
+            f"Rank {rank:02} [📜](https://example.com)" for rank in range(1, 21)
+        ]))
+        cog = SimpleNamespace(bot=SimpleNamespace(
+            get_cog=lambda _: tracker, get_guild=lambda _: SimpleNamespace(name="Sleepy OwO Clan"),
+        ))
+        cog.build_boss_leaderboard = BossGenerator.build_boss_leaderboard.__get__(cog)
         view = BossLeaderboardView(cog, 1, 2, True, "server")
         self.assertEqual(len(view.picker.options), 5)
-        self.assertEqual(view.period.label, "Show yesterday")
-        self.assertTrue(BossLeaderboardView(cog, 1, 2, True, "hit_all").period.disabled)
-        embed = await BossGenerator.build_boss_leaderboard(cog, 1, "server", True)
+        embed = await view.render()
+        self.assertEqual(embed.title, "Sleepy OwO Clan · Top hitters")
+        self.assertEqual(view.page_number.label, "1/2")
+        self.assertTrue(view.previous.disabled)
+        self.assertFalse(view.next.disabled)
+        self.assertIn("Rank 10", embed.description)
+        self.assertNotIn("Rank 11", embed.description)
+        embed = await view.render(page=1)
+        self.assertEqual(view.page_number.label, "2/2")
+        self.assertFalse(view.previous.disabled)
+        self.assertTrue(view.next.disabled)
+        self.assertIn("Rank 20", embed.description)
+        self.assertNotIn("Rank 10", embed.description)
         self.assertIn("📜", embed.description)
         self.assertIn("Guild Boss Result Notifications", embed.fields[0].value)
         self.assertIsNone(embed.footer.text)
+        tracker.damage_leaderboard.assert_awaited_with("server", embed.description.split("**")[1].split(" ")[0], 1, limit=20)
+
+    async def test_hit_rows_use_username_not_ticket_nickname_and_keep_links(self):
+        uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        member = SimpleNamespace(name="player1", display_name="Player 🎟️")
+        guild = SimpleNamespace(get_member=lambda _: member)
+        tracker = TicketTracker(SimpleNamespace(get_guild=lambda _: guild))
+        tracker.store = SimpleNamespace(run_hit_query=lambda *_: [
+            {"user_id": 42, "damage": 123456, "tickets": 2, "logs": uuid},
+        ])
+        rows = await tracker.damage_leaderboard("server", "2026-12-04", 1)
+        self.assertIn("123,456", rows[0])
+        self.assertIn("`player1`", rows[0])
+        self.assertNotIn("🎟", rows[0])
+        self.assertIn(f"[📜](https://owobot.com/battle-log?uuid={uuid})", rows[0])

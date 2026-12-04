@@ -2976,7 +2976,8 @@ class TicketTracker(commands.Cog):
         )
         return f"<@{rows[0]['user_id']}> · {self.recorded_hit_text(rows[0])}" if rows else None
 
-    async def damage_leaderboard(self, board: str, cycle: str, guild_id: int) -> list[str]:
+    async def damage_leaderboard(self, board: str, cycle: str, guild_id: int, *, limit: int = 20) -> list[str]:
+        limit = max(1, min(limit, 20))
         if board == "server":
             rows = await asyncio.to_thread(
                 self.store.run_hit_query,
@@ -2989,14 +2990,24 @@ class TicketTracker(commands.Cog):
                    SELECT user_id, COUNT(*) AS tickets, SUM(damage) AS damage,
                           GROUP_CONCAT(CASE WHEN hit_rank<=3 THEN battle_uuid END) AS logs
                    FROM hits GROUP BY user_id HAVING SUM(damage)>0
-                   ORDER BY damage DESC, user_id LIMIT 10""",
-                (cycle, guild_id),
+                   ORDER BY damage DESC, user_id LIMIT ?""",
+                (cycle, guild_id, limit),
             )
-            return [
-                f"**#{rank}** <@{row['user_id']}> — **{row['damage']:,}** · "
-                f"{row['tickets']} 🎟️ " + " ".join(self.hit_log_icon(uuid) for uuid in row["logs"].split(","))
-                for rank, row in enumerate(rows, 1)
-            ]
+            guild = self.bot.get_guild(guild_id)
+            lines = []
+            for rank, row in enumerate(rows, 1):
+                user_id = row["user_id"]
+                member = (guild.get_member(user_id) if guild else None) or self.bot.get_user(user_id)
+                if member is not None:
+                    name = member.name[:32].replace("`", "ˋ")
+                    player = f"`{name}`"
+                else:
+                    player = f"<@{user_id}>"
+                logs = " ".join(self.hit_log_icon(uuid) for uuid in row["logs"].split(","))
+                lines.append(
+                    f"`{rank:>2}  {row['damage']:>10,}  {row['tickets']:>4}` {player} {logs}"
+                )
+            return lines
         active_ids = tuple(guild.id for guild in self.bot.guilds)
         if not active_ids:
             return []
@@ -3007,15 +3018,17 @@ class TicketTracker(commands.Cog):
             f"""SELECT guild_id, damage, battle_uuid FROM boss_hit_records
                 WHERE damage>0 AND guild_id IN ({placeholders})
                   {"AND cycle=?" if day else ""}
-                ORDER BY damage DESC, battle_uuid LIMIT 10""",
-            (*active_ids, *((day,) if day else ())),
+                ORDER BY damage DESC, battle_uuid LIMIT ?""",
+            (*active_ids, *((day,) if day else ()), limit),
         )
         lines = []
         for rank, row in enumerate(rows, 1):
             guild = self.bot.get_guild(row["guild_id"])
             if guild is not None:
                 name = discord.utils.escape_markdown(guild.name.replace("\n", " ")[:60])
-                lines.append(f"**#{rank}** {name} — {self.recorded_hit_text(row)}")
+                lines.append(
+                    f"`{rank:>2}  {row['damage']:>10,}` {name} {self.hit_log_icon(row['battle_uuid'])}"
+                )
         return lines
 
     async def capture_boss_mail(

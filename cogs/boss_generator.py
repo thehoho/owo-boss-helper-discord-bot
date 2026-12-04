@@ -1600,6 +1600,8 @@ BOSS_BOARD_OPTIONS = (
     ("hit_day", "Global · Daily one-ticket hits"),
     ("hit_all", "Global · All-time one-ticket hits"),
 )
+BOSS_BOARD_PAGE_SIZE = 10
+BOSS_BOARD_LIMIT = 20
 
 
 def boss_board_name(guild: discord.Guild) -> str:
@@ -1622,8 +1624,8 @@ class BossLeaderboardView(discord.ui.View):
         picker.callback = self.choose
         self.picker = picker
         self.add_item(picker)
-        self.period.label = "Show yesterday" if today else "Show today"
-        self.period.disabled = board in {"lifetime", "hit_all"}
+        self.page = 0
+        self.set_page_controls(0, 1)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.owner_id:
@@ -1631,20 +1633,42 @@ class BossLeaderboardView(discord.ui.View):
         await interaction.response.send_message("Use `/boss-leaderboard` to open your own menu.", ephemeral=True)
         return False
 
-    async def change(self, interaction: discord.Interaction, board: str, today: bool) -> None:
+    def set_page_controls(self, page: int, pages: int) -> None:
+        self.page = page
+        self.previous.disabled = page == 0
+        self.next.disabled = page + 1 >= pages
+        self.page_number.label = f"{page + 1}/{pages}"
+
+    async def render(self, page: int = 0) -> discord.Embed:
+        embed, page, pages = await self.cog.build_boss_leaderboard(
+            self.guild_id, self.board, self.today, page=page,
+        )
+        self.set_page_controls(page, pages)
+        return embed
+
+    async def change(self, interaction: discord.Interaction, board: str, page: int) -> None:
         await interaction.response.defer()
-        view = BossLeaderboardView(self.cog, self.guild_id, self.owner_id, today, board)
+        view = BossLeaderboardView(self.cog, self.guild_id, self.owner_id, self.today, board)
         await interaction.edit_original_response(
-            embed=await self.cog.build_boss_leaderboard(self.guild_id, board, today), view=view,
+            embed=await view.render(page), view=view,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+        self.stop()
 
     async def choose(self, interaction: discord.Interaction) -> None:
-        await self.change(interaction, self.picker.values[0], self.today)
+        await self.change(interaction, self.picker.values[0], 0)
 
-    @discord.ui.button(label="Show yesterday", style=discord.ButtonStyle.secondary, row=1)
-    async def period(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
-        await self.change(interaction, self.board, not self.today)
+    @discord.ui.button(label="Previous", emoji="◀️", style=discord.ButtonStyle.secondary, row=1)
+    async def previous(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        await self.change(interaction, self.board, self.page - 1)
+
+    @discord.ui.button(label="1/1", disabled=True, style=discord.ButtonStyle.secondary, row=1)
+    async def page_number(self, _interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        pass
+
+    @discord.ui.button(label="Next", emoji="▶️", style=discord.ButtonStyle.secondary, row=1)
+    async def next(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        await self.change(interaction, self.board, self.page + 1)
 
 
 class BossGenerator(commands.Cog):
@@ -3094,19 +3118,25 @@ class BossGenerator(commands.Cog):
             if highest:
                 embed.add_field(name="Top hit of the day", value=highest, inline=False)
 
-    async def build_boss_leaderboard(self, guild_id: int, board: str, today: bool) -> discord.Embed:
+    async def build_boss_leaderboard(
+        self, guild_id: int, board: str, today: bool, *, page: int = 0,
+    ) -> tuple[discord.Embed, int, int]:
         cycle = current_boss_report_cycle()
         if not today:
             cycle = (date.fromisoformat(cycle) - timedelta(days=1)).isoformat()
         title = dict(BOSS_BOARD_OPTIONS)[board]
         if board == "daily" and not today:
             title = "Global · Bosses defeated yesterday"
+        if board == "server":
+            guild = self.bot.get_guild(guild_id)
+            if guild is not None:
+                title = f"{boss_board_name(guild)} · Top hitters"
         embed = discord.Embed(title=title, color=0x5865F2)
         lines = []
         if board == "daily":
             lines = [
-                f"**#{rank}** {boss_board_name(guild)} — **{wins:,}** defeated"
-                for rank, wins, guild, _ in self.boss_win_standings(cycle)[:10]
+                f"`{rank:>2}  {wins:>7,}` {boss_board_name(guild)}"
+                for rank, wins, guild, _ in self.boss_win_standings(cycle)[:BOSS_BOARD_LIMIT]
             ]
         elif board == "lifetime":
             rows = sorted(
@@ -3115,23 +3145,34 @@ class BossGenerator(commands.Cog):
                 key=lambda row: (-row[0], row[1].id),
             )
             lines = [
-                f"**#{rank}** {boss_board_name(guild)} — **{total:,}** defeated"
-                for rank, (total, guild) in enumerate(rows[:10], 1) if total > 0
+                f"`{rank:>2}  {total:>7,}` {boss_board_name(guild)}"
+                for rank, (total, guild) in enumerate(rows[:BOSS_BOARD_LIMIT], 1) if total > 0
             ]
         else:
             tracker = self.bot.get_cog("TicketTracker")
             if tracker is not None:
-                lines = await tracker.damage_leaderboard(board, cycle, guild_id)
+                lines = await tracker.damage_leaderboard(board, cycle, guild_id, limit=BOSS_BOARD_LIMIT)
         period = "All time" if board in {"lifetime", "hit_all"} else f"{cycle} · Pacific"
-        embed.description = f"**{period}**\n\n" + ("\n".join(lines) or "No recorded results yet.")
+        pages = max(1, (len(lines) + BOSS_BOARD_PAGE_SIZE - 1) // BOSS_BOARD_PAGE_SIZE)
+        page = max(0, min(page, pages - 1))
+        start = page * BOSS_BOARD_PAGE_SIZE
+        heading = {
+            "server": f"`{'#':>2}  {'Damage':>10}  {'Tix':>4}`  **Player**",
+            "daily": "` #  Defeated`  **Server**",
+            "lifetime": "` #  Defeated`  **Server**",
+        }.get(board, f"`{'#':>2}  {'Damage':>10}`  **Server**")
+        embed.description = f"**{period}**\n\n" + (
+            heading + "\n" + "\n".join(lines[start:start + BOSS_BOARD_PAGE_SIZE])
+            if lines else "No recorded results yet."
+        )
         if board == "server":
             embed.add_field(
-                name="Missed the top 10?",
-                value="In `owo settings`, set **Guild Boss Result Notifications** to **True**. "
-                      "Then run `owomail` and open the boss result to record its battle logs.",
+                name="Missing a hit?",
+                value="Turn on **Guild Boss Result Notifications** in `owo settings`, "
+                      "then open the boss result in `owomail` to record its logs.",
                 inline=False,
             )
-        return embed
+        return embed, page, pages
 
     @app_commands.command(name="boss-leaderboard", description="Browse guild-boss wins and damage rankings.")
     @app_commands.guild_only()
@@ -3139,7 +3180,7 @@ class BossGenerator(commands.Cog):
         await interaction.response.defer()
         view = BossLeaderboardView(self, interaction.guild_id, interaction.user.id, today)
         await interaction.followup.send(
-            embed=await self.build_boss_leaderboard(view.guild_id, view.board, view.today),
+            embed=await view.render(),
             view=view, allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -4224,7 +4265,7 @@ class BossGenerator(commands.Cog):
                     if matches_helper_command(message.content, helper_prefix, {"hleaderboard", "hbossleaderboard"}):
                         view = BossLeaderboardView(self, message.guild.id, message.author.id, True)
                         await safe_reply(
-                            message, embed=await self.build_boss_leaderboard(view.guild_id, view.board, view.today),
+                            message, embed=await view.render(),
                             view=view, mention_author=False, allowed_mentions=discord.AllowedMentions.none(),
                         )
                         return
