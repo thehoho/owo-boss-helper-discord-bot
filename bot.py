@@ -114,6 +114,7 @@ async def main() -> None:
         await bot.load_extension("cogs.team_templates")
         logger.info("Team template manager loaded")
         await bot.load_extension("cogs.xp_tools")
+        await bot.load_extension("cogs.grinding_report")
         logger.info("Pet XP calculator and Knowledge reminders loaded")
         await bot.load_extension("cogs.ticket_tracker")
         logger.info("Boss ticket tracker loaded")

@@ -1593,6 +1593,60 @@ async def process_boss_page(
 # ──────────────────────────────────────────────────────────────
 
 
+BOSS_BOARD_OPTIONS = (
+    ("daily", "Global · Bosses defeated today"),
+    ("lifetime", "Global · Lifetime defeats"),
+    ("server", "This server · Top hitters"),
+    ("hit_day", "Global · Daily one-ticket hits"),
+    ("hit_all", "Global · All-time one-ticket hits"),
+)
+
+
+def boss_board_name(guild: discord.Guild) -> str:
+    return discord.utils.escape_markdown(guild.name.replace("\n", " ")[:60])
+
+
+class BossLeaderboardView(discord.ui.View):
+    def __init__(self, cog: "BossGenerator", guild_id: int, owner_id: int, today: bool, board: str = "daily"):
+        super().__init__(timeout=300)
+        self.cog, self.guild_id, self.owner_id = cog, guild_id, owner_id
+        self.today, self.board = today, board
+        picker = discord.ui.Select(
+            placeholder="Choose a leaderboard",
+            options=[
+                discord.SelectOption(label=("Global · Daily defeats" if key == "daily" else label),
+                                     value=key, default=key == board)
+                for key, label in BOSS_BOARD_OPTIONS
+            ],
+        )
+        picker.callback = self.choose
+        self.picker = picker
+        self.add_item(picker)
+        self.period.label = "Show yesterday" if today else "Show today"
+        self.period.disabled = board in {"lifetime", "hit_all"}
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self.owner_id:
+            return True
+        await interaction.response.send_message("Use `/boss-leaderboard` to open your own menu.", ephemeral=True)
+        return False
+
+    async def change(self, interaction: discord.Interaction, board: str, today: bool) -> None:
+        await interaction.response.defer()
+        view = BossLeaderboardView(self.cog, self.guild_id, self.owner_id, today, board)
+        await interaction.edit_original_response(
+            embed=await self.cog.build_boss_leaderboard(self.guild_id, board, today), view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def choose(self, interaction: discord.Interaction) -> None:
+        await self.change(interaction, self.picker.values[0], self.today)
+
+    @discord.ui.button(label="Show yesterday", style=discord.ButtonStyle.secondary, row=1)
+    async def period(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        await self.change(interaction, self.board, not self.today)
+
+
 class BossGenerator(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -2244,7 +2298,8 @@ class BossGenerator(commands.Cog):
                 "• `/boss-report-channel` — daily HIT/SKIP totals at Pacific midnight; "
                 "leave the channel empty to disable reports.\n"
                 f"• `{helper_command(helper_prefix, 'boss report')}` — repost the latest "
-                "completed daily report in the current channel."
+                "completed daily report in the current channel.\n"
+                f"• `{helper_command(helper_prefix, 'boss leaderboard')}` or `/boss-leaderboard` — browse boss rankings."
             ),
             inline=False,
         )
@@ -2670,7 +2725,9 @@ class BossGenerator(commands.Cog):
                 "configure alerts with `/boss-cooldown-channel`, decision helpers with "
                 "`/boss-decision-role`, fighter pings with `/boss-fighter-role`, and "
                 "daily reset reports with `/boss-report-channel`. Repost the latest "
-                f"completed report with `{boss_report}`."
+                f"completed report with `{boss_report}`.\n"
+                f"Browse rankings with `{helper_command(helper_prefix, 'boss leaderboard')}` "
+                f"(`{helper_command(helper_prefix, 'leaderboard')}`) or `/boss-leaderboard`."
             ),
             inline=False,
         )
@@ -2732,7 +2789,8 @@ class BossGenerator(commands.Cog):
                 f"Open `{xp_help}` or `{helper_alias(helper_prefix, 'hexp')}` for the short XP guide. "
                 f"Use `{xp_reminders}` or `/xp-reminders` to save normal and Knowledge weapon presets "
                 "and choose 10/50/100/500/1,000-win prompts. `/xp-calc` forecasts levels and switching benefits; "
-                "the helper reaction under an OwO team page opens its team-aware XP tools."
+                "the helper reaction under an OwO team page opens its team-aware XP tools. "
+                "Use `/grinding-report` for private, opt-in daily XP and boss rewards."
             ),
             inline=False,
         )
@@ -3034,27 +3092,56 @@ class BossGenerator(commands.Cog):
         if callable(highest_hit):
             highest = await highest_hit(cycle, guild_id)
             if highest:
-                embed.add_field(name="Highest recorded hit", value=highest, inline=False)
+                embed.add_field(name="Top hit of the day", value=highest, inline=False)
 
-    @app_commands.command(name="boss-leaderboard", description="See daily guild-boss wins and recorded one-ticket hits.")
-    @app_commands.guild_only()
-    async def boss_leaderboard(self, interaction: discord.Interaction, today: bool = False) -> None:
-        await interaction.response.defer()
+    async def build_boss_leaderboard(self, guild_id: int, board: str, today: bool) -> discord.Embed:
         cycle = current_boss_report_cycle()
         if not today:
             cycle = (date.fromisoformat(cycle) - timedelta(days=1)).isoformat()
-        rows = self.boss_win_standings(cycle)
-        standings = []
-        for rank, wins, guild, lifetime in rows[:10]:
-            name = discord.utils.escape_markdown(guild.name.replace("\n", " "))[:60]
-            total = f" · {lifetime:,} lifetime" if lifetime else ""
-            standings.append(f"**#{rank}** {name} — **{wins:,}** defeated{total}")
-        embed = discord.Embed(title=f"Guild Boss Leaderboard · {cycle}", color=0x5865F2)
-        embed.description = "\n".join(standings) or "No recorded defeats for this Pacific day."
-        tracker = self.bot.get_cog("TicketTracker")
-        if tracker is not None:
-            await tracker.add_damage_standings(embed, cycle, interaction.guild_id)
-        await interaction.followup.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        title = dict(BOSS_BOARD_OPTIONS)[board]
+        if board == "daily" and not today:
+            title = "Global · Bosses defeated yesterday"
+        embed = discord.Embed(title=title, color=0x5865F2)
+        lines = []
+        if board == "daily":
+            lines = [
+                f"**#{rank}** {boss_board_name(guild)} — **{wins:,}** defeated"
+                for rank, wins, guild, _ in self.boss_win_standings(cycle)[:10]
+            ]
+        elif board == "lifetime":
+            rows = sorted(
+                ((int(self.cooldown_config.get(str(guild.id), {}).get("owo_lifetime_defeated") or 0), guild)
+                 for guild in self.bot.guilds),
+                key=lambda row: (-row[0], row[1].id),
+            )
+            lines = [
+                f"**#{rank}** {boss_board_name(guild)} — **{total:,}** defeated"
+                for rank, (total, guild) in enumerate(rows[:10], 1) if total > 0
+            ]
+        else:
+            tracker = self.bot.get_cog("TicketTracker")
+            if tracker is not None:
+                lines = await tracker.damage_leaderboard(board, cycle, guild_id)
+        period = "All time" if board in {"lifetime", "hit_all"} else f"{cycle} · Pacific"
+        embed.description = f"**{period}**\n\n" + ("\n".join(lines) or "No recorded results yet.")
+        if board == "server":
+            embed.add_field(
+                name="Missed the top 10?",
+                value="In `owo settings`, set **Guild Boss Result Notifications** to **True**. "
+                      "Then run `owomail` and open the boss result to record its battle logs.",
+                inline=False,
+            )
+        return embed
+
+    @app_commands.command(name="boss-leaderboard", description="Browse guild-boss wins and damage rankings.")
+    @app_commands.guild_only()
+    async def boss_leaderboard(self, interaction: discord.Interaction, today: bool = True) -> None:
+        await interaction.response.defer()
+        view = BossLeaderboardView(self, interaction.guild_id, interaction.user.id, today)
+        await interaction.followup.send(
+            embed=await self.build_boss_leaderboard(view.guild_id, view.board, view.today),
+            view=view, allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @staticmethod
     def latest_boss_report(config: dict[str, Any]) -> tuple[str, int, int] | None:
@@ -4133,6 +4220,13 @@ class BossGenerator(commands.Cog):
 
                     if is_prefix_boss_report_trigger(message.content, helper_prefix):
                         await self.send_latest_boss_report(message)
+                        return
+                    if matches_helper_command(message.content, helper_prefix, {"hleaderboard", "hbossleaderboard"}):
+                        view = BossLeaderboardView(self, message.guild.id, message.author.id, True)
+                        await safe_reply(
+                            message, embed=await self.build_boss_leaderboard(view.guild_id, view.board, view.today),
+                            view=view, mention_author=False, allowed_mentions=discord.AllowedMentions.none(),
+                        )
                         return
 
                     owo_prefix = await get_guild_owo_prefix(message.guild.id)

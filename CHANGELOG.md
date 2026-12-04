@@ -1,3 +1,9 @@
+## v0.16.24-beta - Leaderboard Menu and Grinding Reports
+
+- Added `h leaderboard` and `h boss leaderboard`, with five selectable rankings, a day toggle, and scroll icons for battle logs.
+- Daily guild reports highlight the top hit. Verified OwO boss mail can record hits for another installed guild when its name matches uniquely.
+- Added private opt-in grinding reports for battle XP, normal hunt pet XP, and boss mail rewards. Each pet gets the full XP shown on its line and is grouped by its OwO emoji name.
+
 ## v0.16.23-beta - Boss Leaderboards and Knowledge Timing
 
 - Rewrote the Neon weapon dex guide as copyable plain text, based on Pencilvester's notes.

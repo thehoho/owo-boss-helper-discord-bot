@@ -2281,6 +2281,9 @@ class XPTools(commands.Cog):
         for item in tuple(self.pending_by_channel.get(request.channel_id, ())):
             if item.user_id == request.user_id and item.command_message_id <= request.command_message_id:
                 self.consume_pending(item)
+        analytics = getattr(self.bot, "get_cog", lambda _: None)("GrindingReports")
+        if analytics is not None and request.user_id in analytics.enabled and result.xp:
+            analytics.queue_battle(request.user_id, message.id, result.xp)
         if not profile.enabled:
             return
         owo_prefix = await get_guild_owo_prefix(request.guild_id)

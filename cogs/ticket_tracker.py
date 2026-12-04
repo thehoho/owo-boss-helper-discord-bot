@@ -2894,7 +2894,7 @@ class TicketTracker(commands.Cog):
                LEFT JOIN boss_hit_records r ON r.battle_uuid = e.battle_uuid
                WHERE r.battle_uuid IS NULL OR (r.damage IS NULL AND r.attempted_at < ?)
                ORDER BY e.detected_at DESC LIMIT 6""",
-            (now - 86_400, now - 86_400, now - 1800),
+            (now - 86_400, now - 172_800, now - 1800),
         )
         for row in rows:
             uuid = row["battle_uuid"]
@@ -2927,8 +2927,12 @@ class TicketTracker(commands.Cog):
             )
 
     @staticmethod
+    def hit_log_icon(uuid: str) -> str:
+        return f"[📜](https://owobot.com/battle-log?uuid={uuid})"
+
+    @staticmethod
     def recorded_hit_text(row: sqlite3.Row) -> str:
-        return f"**{row['damage']:,}** · [Battle log](https://owobot.com/battle-log?uuid={row['battle_uuid']})"
+        return f"**{row['damage']:,}** {TicketTracker.hit_log_icon(row['battle_uuid'])}"
 
     async def highest_recorded_hit(self, cycle: str, guild_id: int) -> str | None:
         rows = await asyncio.to_thread(
@@ -2940,72 +2944,72 @@ class TicketTracker(commands.Cog):
         )
         return f"<@{rows[0]['user_id']}> · {self.recorded_hit_text(rows[0])}" if rows else None
 
-    async def add_damage_standings(
-        self, embed: discord.Embed, cycle: str, guild_id: int | None
-    ) -> None:
-        active_ids = tuple(guild.id for guild in self.bot.guilds)
-        if not active_ids:
-            return
-        placeholders = ",".join("?" for _ in active_ids)
-        for day, label, limit in (
-            (cycle, "Top one-ticket hits", 5),
-            (None, "All-time recorded hit", 1),
-        ):
+    async def damage_leaderboard(self, board: str, cycle: str, guild_id: int) -> list[str]:
+        if board == "server":
             rows = await asyncio.to_thread(
                 self.store.run_hit_query,
-                f"""SELECT guild_id, damage, battle_uuid FROM boss_hit_records
-                    WHERE damage>0 AND guild_id IN ({placeholders})
-                      {"AND cycle=?" if day else ""}
-                    ORDER BY damage DESC, battle_uuid LIMIT ?""",
-                (*active_ids, *((day,) if day else ()), limit),
-            )
-            lines = []
-            for row in rows:
-                guild = self.bot.get_guild(row["guild_id"])
-                if guild is not None:
-                    name = discord.utils.escape_markdown(guild.name.replace("\n", " "))[:60]
-                    lines.append(f"{name} · {self.recorded_hit_text(row)}")
-            if lines:
-                embed.add_field(name=label, value="\n".join(lines), inline=False)
-        if guild_id is not None:
-            rows = await asyncio.to_thread(
-                self.store.run_hit_query,
-                """SELECT user_id, COUNT(*) AS tickets, SUM(damage) AS damage
-                   FROM boss_hit_records WHERE cycle=? AND guild_id=? AND damage IS NOT NULL
-                   GROUP BY user_id HAVING SUM(damage)>0 ORDER BY damage DESC, user_id LIMIT 10""",
+                """WITH hits AS (
+                       SELECT user_id, battle_uuid, damage, ROW_NUMBER() OVER (
+                           PARTITION BY user_id ORDER BY damage DESC, battle_uuid
+                       ) AS hit_rank
+                       FROM boss_hit_records WHERE cycle=? AND guild_id=? AND damage IS NOT NULL
+                   )
+                   SELECT user_id, COUNT(*) AS tickets, SUM(damage) AS damage,
+                          GROUP_CONCAT(CASE WHEN hit_rank<=3 THEN battle_uuid END) AS logs
+                   FROM hits GROUP BY user_id HAVING SUM(damage)>0
+                   ORDER BY damage DESC, user_id LIMIT 10""",
                 (cycle, guild_id),
             )
-            if rows:
-                embed.add_field(
-                    name="This server · total recorded hits",
-                    value="\n".join(
-                        f"<@{row['user_id']}> · **{row['damage']:,}** ({row['tickets']} tickets)"
-                        for row in rows
-                    ),
-                    inline=False,
-                )
-        embed.set_footer(text="Damage is measured as net boss HP removed in readable battle logs.")
+            return [
+                f"**#{rank}** <@{row['user_id']}> — **{row['damage']:,}** · "
+                f"{row['tickets']} 🎟️ " + " ".join(self.hit_log_icon(uuid) for uuid in row["logs"].split(","))
+                for rank, row in enumerate(rows, 1)
+            ]
+        active_ids = tuple(guild.id for guild in self.bot.guilds)
+        if not active_ids:
+            return []
+        placeholders = ",".join("?" for _ in active_ids)
+        day = cycle if board == "hit_day" else None
+        rows = await asyncio.to_thread(
+            self.store.run_hit_query,
+            f"""SELECT guild_id, damage, battle_uuid FROM boss_hit_records
+                WHERE damage>0 AND guild_id IN ({placeholders})
+                  {"AND cycle=?" if day else ""}
+                ORDER BY damage DESC, battle_uuid LIMIT 10""",
+            (*active_ids, *((day,) if day else ())),
+        )
+        lines = []
+        for rank, row in enumerate(rows, 1):
+            guild = self.bot.get_guild(row["guild_id"])
+            if guild is not None:
+                name = discord.utils.escape_markdown(guild.name.replace("\n", " ")[:60])
+                lines.append(f"**#{rank}** {name} — {self.recorded_hit_text(row)}")
+        return lines
 
     async def capture_boss_mail(
         self, guild_id: int, text: str, owner_id: int
     ) -> None:
-        guild = self.bot.get_guild(guild_id)
-        if guild is None or owner_id in self.tracking_opt_outs.get(guild_id, ()):
+        server = BOSS_MAIL_SERVER_RE.search(text.replace("**", "").replace("`", ""))
+        if server is None:
             return
-        # Mail can be viewed in a different server; never assign it to the
-        # current server unless the named clan uniquely matches it.
-        if sum(other.name == guild.name for other in self.bot.guilds) != 1:
+        matches = [guild for guild in self.bot.guilds if guild.name == server.group(1)]
+        if len(matches) != 1:
             return
-        uuids = boss_mail_logs(text, guild.name)
-        if not uuids:
+        guild = matches[0]
+        if owner_id in self.tracking_opt_outs.get(guild.id, ()):
             return
-        received = re.search(r"(?im)\bReceived:\s*<t:(\d{9,12})(?::[A-Za-z])?>", text)
+        received = re.search(r"(?im)\bReceived:\s*<t:(\d{9,12})(?::[A-Za-z])?>", text.replace("*", ""))
         if received is None:
             return
         timestamp = int(received.group(1))
-        if not int(time.time()) - 86_400 <= timestamp <= int(time.time()) + 60:
+        if not int(time.time()) - 7 * 86_400 <= timestamp <= int(time.time()) + 60:
             return
-        await asyncio.to_thread(self.store.save_mail_hit_links, guild_id, owner_id, timestamp, uuids)
+        analytics = self.bot.get_cog("GrindingReports")
+        if analytics is not None:
+            await analytics.record_boss(owner_id, guild.id, timestamp, text)
+        uuids = boss_mail_logs(text, guild.name)
+        if uuids and timestamp >= int(time.time()) - 172_800:
+            await asyncio.to_thread(self.store.save_mail_hit_links, guild.id, owner_id, timestamp, uuids)
 
     async def boss_mail_owner(self, message: discord.Message) -> int | None:
         metadata = getattr(message, "interaction_metadata", None)
