@@ -121,6 +121,37 @@ BATTLE_LOG_UUID_RE = re.compile(
     re.IGNORECASE,
 )
 BATTLE_USER_MENTION_RE = re.compile(r"<@!?(\d{15,22})>")
+BOSS_MAIL_SERVER_RE = re.compile(
+    r"(?im)^[ \t]*You(?: and [\d,]+ other users?)? defeated the guild boss in "
+    r"(.+?)![ \t]*$"
+)
+BOSS_MAIL_DAMAGE_RE = re.compile(
+    r"(?im)^[ \t]*You dealt [\d,]+ damage and were ranked \d+(?:st|nd|rd|th) "
+    r"in the damage leaderboard\."
+)
+MAILBOX_OWNER_RE = re.compile(
+    r"(?im)^[ \t#*]*(?:📫|📬|📪|📭|<a?:\w+:\d+>)?[ \t]*"
+    r"<@!?(\d{15,22})>[ \t]*['’]s Mailbox[ \t*]*$"
+)
+
+
+def mailbox_owner_id(text: str) -> int | None:
+    owners = set(MAILBOX_OWNER_RE.findall(text))
+    return int(owners.pop()) if len(owners) == 1 else None
+
+
+def boss_mail_logs(text: str, guild_name: str) -> tuple[str, ...]:
+    cleaned = text.replace("**", "").replace("`", "")
+    server = BOSS_MAIL_SERVER_RE.search(cleaned)
+    if (
+        "you defeated a guild boss!" not in cleaned.casefold()
+        or server is None
+        or server.group(1) != guild_name
+        or BOSS_MAIL_DAMAGE_RE.search(cleaned) is None
+    ):
+        return ()
+    uuids = tuple(dict.fromkeys(uuid.lower() for uuid in BATTLE_LOG_UUID_RE.findall(cleaned)))
+    return uuids if len(uuids) <= 20 else ()
 
 
 @dataclass(frozen=True)
@@ -741,6 +772,46 @@ class TicketStore:
                 "CREATE INDEX IF NOT EXISTS idx_ticket_battle_events_boss "
                 "ON ticket_battle_events(guild_id, boss_message_id, user_id)"
             )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ticket_battle_events_detected "
+                "ON ticket_battle_events(detected_at)"
+            )
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS boss_hit_records (
+                    battle_uuid TEXT PRIMARY KEY, guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL, cycle TEXT, damage INTEGER,
+                    attempted_at INTEGER NOT NULL
+                )
+            """)
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_boss_hit_cycle ON boss_hit_records(cycle, guild_id, damage)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_boss_hit_damage ON boss_hit_records(damage DESC)"
+            )
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS boss_mail_hit_links (
+                    battle_uuid TEXT PRIMARY KEY, guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL, detected_at INTEGER NOT NULL
+                )
+            """)
+
+    def run_hit_query(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+        with self._connect() as connection:
+            return connection.execute(sql, args).fetchall()
+
+    def save_mail_hit_links(
+        self, guild_id: int, owner_id: int, timestamp: int,
+        uuids: tuple[str, ...],
+    ) -> None:
+        with self._connect() as connection:
+            connection.executemany(
+                """INSERT OR IGNORE INTO boss_mail_hit_links
+                   (guild_id, user_id, battle_uuid, detected_at)
+                   VALUES (?, ?, ?, ?)""",
+                ((guild_id, owner_id, uuid, timestamp) for uuid in uuids),
+            )
+            connection.execute("DELETE FROM boss_mail_hit_links WHERE detected_at < ?", (int(time.time()) - 172_800,))
 
     async def set_channel(self, guild_id: int, channel_id: int) -> None:
         async with self.lock:
@@ -2474,6 +2545,8 @@ class TicketTracker(commands.Cog):
         self.reset_task: asyncio.Task[None] | None = None
         self.startup_task: asyncio.Task[None] | None = None
         self.stale_cleanup_task: asyncio.Task[None] | None = None
+        self.boss_damage_task: asyncio.Task[None] | None = None
+        self.mailbox_owners: dict[tuple[int, int], tuple[int, float]] = {}
         self.processed_responses: dict[tuple[int, int], float] = {}
         self.capture_tasks: dict[tuple[int, int], asyncio.Task[bool]] = {}
         self.board_refresh_tasks: dict[int, asyncio.Task[None]] = {}
@@ -2505,16 +2578,18 @@ class TicketTracker(commands.Cog):
         self.bot.add_view(TicketBoardView(self))
         self.reset_task = asyncio.create_task(self.daily_reset_loop())
         self.stale_cleanup_task = asyncio.create_task(self.stale_cleanup_loop())
+        self.boss_damage_task = asyncio.create_task(self.boss_damage_loop())
         logger.info("Boss ticket storage ready at %s", DATABASE_FILE)
 
     async def cog_unload(self) -> None:
         self._closing = True
-        for task in (self.reset_task, self.startup_task, self.stale_cleanup_task):
+        for task in (self.reset_task, self.startup_task, self.stale_cleanup_task, self.boss_damage_task):
             if task:
                 task.cancel()
         self.reset_task = None
         self.startup_task = None
         self.stale_cleanup_task = None
+        self.boss_damage_task = None
         for task in self.capture_tasks.values():
             task.cancel()
         for task in self.board_refresh_tasks.values():
@@ -2786,6 +2861,178 @@ class TicketTracker(commands.Cog):
                 update.hits_applied,
                 result,
             )
+
+    async def boss_damage_loop(self) -> None:
+        await self.bot.wait_until_ready()
+        while True:
+            try:
+                await self.import_boss_hits()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Could not update recorded boss damage")
+            await asyncio.sleep(20)
+
+    async def import_boss_hits(self) -> None:
+        generator = self.bot.get_cog("BossGenerator")
+        if generator is None:
+            return
+        now = int(time.time())
+        rows = await asyncio.to_thread(
+            self.store.run_hit_query,
+            """WITH candidates AS (
+                   SELECT battle_uuid, guild_id, user_id, detected_at
+                   FROM ticket_battle_events WHERE detected_at >= ?
+                   UNION ALL
+                   SELECT m.battle_uuid, m.guild_id, m.user_id, m.detected_at
+                   FROM boss_mail_hit_links m WHERE m.detected_at >= ?
+                     AND NOT EXISTS (SELECT 1 FROM ticket_battle_events e
+                         WHERE e.guild_id = m.guild_id AND e.battle_uuid = m.battle_uuid)
+               )
+               SELECT e.battle_uuid, e.guild_id, e.user_id, e.detected_at
+               FROM candidates e
+               LEFT JOIN boss_hit_records r ON r.battle_uuid = e.battle_uuid
+               WHERE r.battle_uuid IS NULL OR (r.damage IS NULL AND r.attempted_at < ?)
+               ORDER BY e.detected_at DESC LIMIT 6""",
+            (now - 86_400, now - 86_400, now - 1800),
+        )
+        for row in rows:
+            uuid = row["battle_uuid"]
+            if not BATTLE_LOG_UUID_RE.fullmatch(f"owobot.com/battle-log?uuid={uuid}"):
+                continue
+            excluded = (
+                row["user_id"] in self.tracking_opt_outs.get(row["guild_id"], ())
+                or row["user_id"] in self.blocked_users.get(row["guild_id"], ())
+            )
+            log = None if excluded else await generator.fetch_battle_log_hp(uuid)
+            cycle, damage = None, 0 if excluded else None
+            if log is not None:
+                hit_at = log.timestamp_ms // 1000
+                if row["detected_at"] - 7200 <= hit_at <= row["detected_at"] + 60:
+                    cycle = current_pacific_date(datetime.fromtimestamp(hit_at, tz=PACIFIC)).isoformat()
+                    # Net boss HP removed, not gross damage or a multi-hit card total.
+                    damage = max(0, sum(log.initial_hp) - sum(log.final_hp))
+                else:
+                    damage = 0
+            await asyncio.to_thread(
+                self.store.run_hit_query,
+                """INSERT INTO boss_hit_records (battle_uuid, guild_id, user_id, cycle, damage, attempted_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(battle_uuid) DO UPDATE SET cycle=excluded.cycle,
+                     damage=excluded.damage, attempted_at=excluded.attempted_at
+                   WHERE boss_hit_records.damage IS NULL
+                     AND boss_hit_records.guild_id=excluded.guild_id
+                     AND boss_hit_records.user_id=excluded.user_id""",
+                (uuid, row["guild_id"], row["user_id"], cycle, damage, now),
+            )
+
+    @staticmethod
+    def recorded_hit_text(row: sqlite3.Row) -> str:
+        return f"**{row['damage']:,}** · [Battle log](https://owobot.com/battle-log?uuid={row['battle_uuid']})"
+
+    async def highest_recorded_hit(self, cycle: str, guild_id: int) -> str | None:
+        rows = await asyncio.to_thread(
+            self.store.run_hit_query,
+            """SELECT user_id, damage, battle_uuid FROM boss_hit_records
+               WHERE cycle=? AND guild_id=? AND damage>0
+               ORDER BY damage DESC, battle_uuid LIMIT 1""",
+            (cycle, guild_id),
+        )
+        return f"<@{rows[0]['user_id']}> · {self.recorded_hit_text(rows[0])}" if rows else None
+
+    async def add_damage_standings(
+        self, embed: discord.Embed, cycle: str, guild_id: int | None
+    ) -> None:
+        active_ids = tuple(guild.id for guild in self.bot.guilds)
+        if not active_ids:
+            return
+        placeholders = ",".join("?" for _ in active_ids)
+        for day, label, limit in (
+            (cycle, "Top one-ticket hits", 5),
+            (None, "All-time recorded hit", 1),
+        ):
+            rows = await asyncio.to_thread(
+                self.store.run_hit_query,
+                f"""SELECT guild_id, damage, battle_uuid FROM boss_hit_records
+                    WHERE damage>0 AND guild_id IN ({placeholders})
+                      {"AND cycle=?" if day else ""}
+                    ORDER BY damage DESC, battle_uuid LIMIT ?""",
+                (*active_ids, *((day,) if day else ()), limit),
+            )
+            lines = []
+            for row in rows:
+                guild = self.bot.get_guild(row["guild_id"])
+                if guild is not None:
+                    name = discord.utils.escape_markdown(guild.name.replace("\n", " "))[:60]
+                    lines.append(f"{name} · {self.recorded_hit_text(row)}")
+            if lines:
+                embed.add_field(name=label, value="\n".join(lines), inline=False)
+        if guild_id is not None:
+            rows = await asyncio.to_thread(
+                self.store.run_hit_query,
+                """SELECT user_id, COUNT(*) AS tickets, SUM(damage) AS damage
+                   FROM boss_hit_records WHERE cycle=? AND guild_id=? AND damage IS NOT NULL
+                   GROUP BY user_id HAVING SUM(damage)>0 ORDER BY damage DESC, user_id LIMIT 10""",
+                (cycle, guild_id),
+            )
+            if rows:
+                embed.add_field(
+                    name="This server · total recorded hits",
+                    value="\n".join(
+                        f"<@{row['user_id']}> · **{row['damage']:,}** ({row['tickets']} tickets)"
+                        for row in rows
+                    ),
+                    inline=False,
+                )
+        embed.set_footer(text="Damage is measured as net boss HP removed in readable battle logs.")
+
+    async def capture_boss_mail(
+        self, guild_id: int, text: str, owner_id: int
+    ) -> None:
+        guild = self.bot.get_guild(guild_id)
+        if guild is None or owner_id in self.tracking_opt_outs.get(guild_id, ()):
+            return
+        # Mail can be viewed in a different server; never assign it to the
+        # current server unless the named clan uniquely matches it.
+        if sum(other.name == guild.name for other in self.bot.guilds) != 1:
+            return
+        uuids = boss_mail_logs(text, guild.name)
+        if not uuids:
+            return
+        received = re.search(r"(?im)\bReceived:\s*<t:(\d{9,12})(?::[A-Za-z])?>", text)
+        if received is None:
+            return
+        timestamp = int(received.group(1))
+        if not int(time.time()) - 86_400 <= timestamp <= int(time.time()) + 60:
+            return
+        await asyncio.to_thread(self.store.save_mail_hit_links, guild_id, owner_id, timestamp, uuids)
+
+    async def boss_mail_owner(self, message: discord.Message) -> int | None:
+        metadata = getattr(message, "interaction_metadata", None)
+        owner_id = getattr(getattr(metadata, "user", None), "id", None)
+        if isinstance(owner_id, int):
+            return owner_id
+        reference = getattr(getattr(message, "reference", None), "resolved", None)
+        if not isinstance(reference, discord.Message) or reference.author.bot:
+            return None
+        if reference.channel.id != message.channel.id or message.guild is None:
+            return None
+        prefix = await get_guild_owo_prefix(message.guild.id)
+        if is_owo_prefixed_command(reference.content, prefix, {"mail"}):
+            return reference.author.id
+        return None
+
+    def observe_mailbox(self, channel_id: int, message_id: int, text: str) -> None:
+        owner_id = mailbox_owner_id(text)
+        if owner_id is None:
+            return
+        now = time.monotonic()
+        self.mailbox_owners = {
+            key: value for key, value in self.mailbox_owners.items() if value[1] > now
+        }
+        self.mailbox_owners[(channel_id, message_id)] = (owner_id, now + 900)
+        if len(self.mailbox_owners) > 1024:
+            del self.mailbox_owners[next(iter(self.mailbox_owners))]
 
     async def cleanup_stale_once(self) -> int:
         removed = await self.store.cleanup_stale_statuses()
@@ -4141,6 +4388,14 @@ class TicketTracker(commands.Cog):
             if message.author.id != OWO_BOT_ID:
                 return
             text = extract_message_text(message)
+            self.observe_mailbox(message.channel.id, message.id, text)
+            if "you defeated a guild boss!" in text.casefold():
+                # Discord supplies the invoker identity when the card carries
+                # interaction metadata. Never infer mail ownership by timing.
+                owner_id = await self.boss_mail_owner(message)
+                if owner_id:
+                    await self.capture_boss_mail(message.guild.id, text, owner_id)
+                return
             if looks_like_guild_boss_card(text):
                 self.queue_boss_snapshot(
                     message.guild.id,
@@ -4160,7 +4415,26 @@ class TicketTracker(commands.Cog):
                 return
             data = dict(payload.data)
             author_id = int((data.get("author") or {}).get("id", 0) or 0)
+            cached = getattr(payload, "cached_message", None)
+            if not author_id and cached is not None:
+                author_id = cached.author.id
             text = extract_raw_text(data)
+            remembered = getattr(self, "mailbox_owners", {}).get((payload.channel_id, payload.message_id))
+            if author_id == OWO_BOT_ID:
+                self.observe_mailbox(payload.channel_id, payload.message_id, text)
+            if not author_id and remembered and remembered[1] > time.monotonic():
+                author_id = OWO_BOT_ID  # This exact message was observed from OwO.
+            if author_id == OWO_BOT_ID and "you defeated a guild boss!" in text.casefold():
+                owner = (data.get("interaction_metadata") or {}).get("user") or {}
+                owner_id = str(owner.get("id") or "")
+                verified_id = remembered[0] if remembered and remembered[1] > time.monotonic() else None
+                if verified_id is None and owner_id.isdigit():
+                    verified_id = int(owner_id)
+                if verified_id is None and cached is not None:
+                    verified_id = await self.boss_mail_owner(cached)
+                if verified_id:
+                    await self.capture_boss_mail(payload.guild_id, text, verified_id)
+                return
             is_active_boss = self.is_active_boss_message(
                 payload.guild_id, payload.message_id
             )

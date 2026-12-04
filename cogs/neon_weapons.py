@@ -1854,34 +1854,24 @@ class NeonWeapons(commands.Cog):
         )
         dex_short = helper_alias(helper_prefix, "hwd")
         calculate_emoji = ui_emoji_text(self.bot, "neon_calculate", "🧮")
-        embed = discord.Embed(
-            title="🧾 Neon weapon dex helper",
-            description=(
-                "To upload and clean up your weapon data for Neon:\n\n"
-                "**1.** Run `nw inv public`.\n"
-                "**2.** Run `ww`.\n"
-                f"**3.** Click Neon's reaction {calculate_emoji} on the `ww` message.\n"
-                "**4.** Click the right arrow ➡️ through every weapon page.\n"
-                "-# The helper can only scan the pages that Neon actually displays.\n"
-                f"**5.** If your weapons are already uploaded to Neon, run `{owo_prefix}inv`, "
-                "then use Neon's `/weapon inv check` in the same channel. It compares "
-                "your current OwO inventory with Neon's saved inventory and shows any "
-                "weapons that still need to be uploaded.\n\n"
-                "OwO Boss Helper scans Neon weapon pages from NeonUtil and saves weapons where Neon shows **M / max possible** or any scanned row without a green saved tick. "
-                f"Then run `{dex_short}`, `{helper_command(helper_prefix, 'dex')}`, "
-                f"or `{helper_command(helper_prefix, 'weapon dex')}` to get guided "
-                "alternating `ww <weapon_id>` / `wuse <weapon_id>` commands.\n\n"
-                "Battle helpers can scan another member's Neon filtered pages; the queue "
-                "is saved under the member shown in Neon's title. Helpers can run "
-                f"`{dex_short} @member` to dex that member's queue, combine weapon filters "
-                f"such as `{dex_short} dagger shield 100`, and any confirmed Neon blueprint "
-                "removes the weapon from every matching owner's queue across all servers "
-                "the helper can see."
-            ),
-            color=0xFEE75C,
+        await safe_reply(
+            message,
+            "**Setting up Neon**\n"
+            "1. Run the exact command `nw inv public`.\n"
+            f"2. Run `{owo_prefix}w`.\n"
+            f"3. Click Neon's {calculate_emoji} reaction on the **OwO weapons message**.\n"
+            "4. On that same **OwO message**, not Neon's, click ➡️ through every page.\n\n"
+            "**Updating new weapons**\n"
+            f"5. Run `{owo_prefix}inv`, then `/weapon inv check` in the same channel.\n"
+            f"6. If the inventories differ, run `{owo_prefix}w` and click {calculate_emoji} again. "
+            "Page through just the new weapons.\n\n"
+            "**Dexing weapons**\n"
+            f"7. Run `nw` and page through Neon's results.\n"
+            f"8. Run `{dex_short}` and copy each command in order.\n"
+            f"Try `nw pd` → `{dex_short} pd` for daggers, or use `sac` or `shield` as the filter.\n"
+            "-# Guide based on Pencilvester's Neon weapon setup notes.",
+            mention_author=False,
         )
-        embed.set_footer(text="Guide based on Pencilvester's Neon weapon setup notes.")
-        await safe_reply(message, embed=embed, mention_author=False)
 
     @staticmethod
     def user_display_name(user: discord.abc.User) -> str:

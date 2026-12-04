@@ -502,23 +502,28 @@ def parse_number(value: str) -> int:
 
 
 def parse_battle_result(text: str) -> BattleResult | None:
-    normalized = re.sub(r"\s+", " ", text or "").strip()
-    streak_match = re.search(r"\bStreak\s*:\s*([\d,]+)", normalized, re.IGNORECASE)
-    if streak_match is None:
+    # Read only the result footer, not a team name, opponent name, or a stats field.
+    footer = re.search(
+        r"(?im)^[ \t]*(?:you (?:win|won|lose|lost)\b|(?:the )?battle (?:was|ended)\b|"
+        r"you (?:tie|tied|drew)\b|(?:tie|draw)\b)[^\n]*\|\s*Streak\s*:\s*([\d,]+)[*!` \t]*$",
+        (text or "").replace("`", "").replace("*", ""),
+    )
+    if footer is None:
         return None
+    normalized = footer.group(0)
     lowered = normalized.casefold()
     if re.search(r"\byou\s+(?:win|won)\b", lowered):
         outcome = "win"
     elif re.search(r"\byou\s+(?:lose|lost)\b", lowered):
         outcome = "loss"
-    elif re.search(r"\b(?:tie|tied|draw)\b", lowered):
+    elif re.search(r"\b(?:tie|tied|draw|drew)\b", lowered):
         outcome = "tie"
     else:
         return None
     xp_match = re.search(r"\+\s*([\d,]+)\s*xp\b", normalized, re.IGNORECASE)
     return BattleResult(
         outcome=outcome,
-        streak=parse_number(streak_match.group(1)),
+        streak=parse_number(footer.group(1)),
         xp=parse_number(xp_match.group(1)) if xp_match else None,
     )
 
@@ -1003,22 +1008,15 @@ class XPReminderStore:
 
 def identity_tokens(user: discord.abc.User) -> tuple[str, ...]:
     values = {
-        str(getattr(user, "id", "")),
-        str(getattr(user, "name", "")),
-        str(getattr(user, "display_name", "")),
-        str(getattr(user, "global_name", "")),
+        getattr(user, "name", None),
+        getattr(user, "display_name", None),
+        getattr(user, "global_name", None),
     }
-    return tuple(
-        sorted(
-            {
-                re.sub(r"[^a-z0-9_]", "", value.casefold())
-                for value in values
-                if re.sub(r"[^a-z0-9_]", "", value.casefold())
-            },
-            key=len,
-            reverse=True,
-        )
-    )
+    return tuple(sorted({battle_identity(value) for value in values if value} - {""}))
+
+
+def battle_identity(value: str) -> str:
+    return " ".join(value.casefold().split())
 
 
 class ReminderIntervalSelect(discord.ui.Select):
@@ -1719,6 +1717,8 @@ class XPTools(commands.Cog):
         self.bot = bot
         self.store = XPReminderStore(DATABASE_FILE)
         self.pending_by_channel: dict[int, list[PendingBattle]] = {}
+        self.result_locks = [asyncio.Lock() for _ in range(64)]
+        self.pending_cleanup_at = 0.0
 
     async def cog_load(self) -> None:
         await self.store.initialize()
@@ -1740,10 +1740,12 @@ class XPTools(commands.Cog):
     async def arm_battle(self, message: discord.Message) -> None:
         if message.guild is None:
             return
-        profile = await self.store.get(message.guild.id, message.author.id)
-        if not profile.enabled:
-            return
-        pending = [item for item in self.purge_pending(message.channel.id) if item.user_id != message.author.id]
+        now = time.monotonic()
+        if now >= self.pending_cleanup_at:
+            for channel_id in list(self.pending_by_channel):
+                self.purge_pending(channel_id)
+            self.pending_cleanup_at = now + PENDING_BATTLE_SECONDS
+        pending = self.purge_pending(message.channel.id)
         pending.append(
             PendingBattle(
                 guild_id=message.guild.id,
@@ -1751,33 +1753,48 @@ class XPTools(commands.Cog):
                 user_id=message.author.id,
                 command_message_id=message.id,
                 identity_tokens=identity_tokens(message.author),
-                created_at=time.monotonic(),
+                created_at=now,
             )
         )
-        self.pending_by_channel[message.channel.id] = pending
+        self.pending_by_channel[message.channel.id] = pending[-64:]
 
     def match_pending(self, message: discord.Message, text: str) -> PendingBattle | None:
         if message.guild is None:
             return None
-        pending = [item for item in self.purge_pending(message.channel.id) if item.guild_id == message.guild.id]
+        pending = [
+            item for item in self.purge_pending(message.channel.id)
+            if item.guild_id == message.guild.id and item.command_message_id < message.id
+        ]
         if not pending:
             return None
         reference_id = message.reference.message_id if message.reference is not None else None
         if reference_id:
-            for item in pending:
-                if item.command_message_id == reference_id:
-                    return item
-        mentioned = {user.id for user in message.mentions}
-        for item in pending:
-            if item.user_id in mentioned:
-                return item
-        normalized = re.sub(r"[^a-z0-9_]", "", text.casefold())
-        identified = [
-            item for item in pending if any(token and token in normalized for token in item.identity_tokens)
+            return next((item for item in pending if item.command_message_id == reference_id), None)
+        # Prefer OwO's author label; a player-controlled team name or pet
+        # nickname in the body is not a source of identity.
+        labels = [
+            embed.author.name for embed in getattr(message, "embeds", ())
+            if embed.author and embed.author.name
         ]
-        if len(identified) == 1:
-            return identified[0]
-        return pending[0] if len(pending) == 1 else None
+        header = "\n".join(labels) if labels else (text.splitlines() or [""])[0]
+        actors = re.findall(r"(?im)^[ \t]*(.+?)[ \t]+goes into battle![ \t]*$", header)
+        if len(actors) != 1:
+            return None
+        name = battle_identity(actors[0].strip("*"))
+        mention = re.fullmatch(r"<@!?(\d+)>", name)
+        identified = [
+            item for item in pending
+            if (item.user_id == int(mention.group(1)) if mention else name in item.identity_tokens)
+        ]
+        # Multiple commands from one known player can include cooldown
+        # responses. Never choose between two different players with one name.
+        matches = [
+            item for item in identified
+            if message.id < item.command_message_id + (PENDING_BATTLE_SECONDS * 1000 << 22)
+        ]
+        if len({item.user_id for item in matches}) != 1:
+            return None
+        return max(matches, key=lambda item: item.command_message_id)
 
     def consume_pending(self, request: PendingBattle) -> None:
         remaining = [item for item in self.pending_by_channel.get(request.channel_id, []) if item != request]
@@ -2250,9 +2267,21 @@ class XPTools(commands.Cog):
         request = self.match_pending(message, text)
         if request is None:
             return
-        self.consume_pending(request)
+        async with self.result_locks[request.user_id % len(self.result_locks)]:
+            if request not in self.pending_by_channel.get(request.channel_id, ()):
+                return
+            await self.process_matched_battle(message, result, request)
+
+    async def process_matched_battle(
+        self, message: discord.Message, result: BattleResult, request: PendingBattle
+    ) -> None:
         profile = await self.store.get(request.guild_id, request.user_id)
-        if not profile.enabled or profile.last_battle_message_id == message.id:
+        if profile.last_battle_message_id >= message.id:
+            return
+        for item in tuple(self.pending_by_channel.get(request.channel_id, ())):
+            if item.user_id == request.user_id and item.command_message_id <= request.command_message_id:
+                self.consume_pending(item)
+        if not profile.enabled:
             return
         owo_prefix = await get_guild_owo_prefix(request.guild_id)
         mention = f"<@{request.user_id}> " if profile.mention else ""
@@ -2325,6 +2354,12 @@ class XPTools(commands.Cog):
             last_battle_message_id=message.id,
         )
         if result.outcome != "win" or not should_prompt_switch(result.streak, profile.interval):
+            return
+        if any(
+            item.user_id == request.user_id and item.command_message_id > message.id
+            for item in self.purge_pending(request.channel_id)
+        ):
+            # An update to an old card arrived after the player already fought again.
             return
         target = next_switch_streak(result.streak, profile.interval)
         commands = weapon_switch_commands(profile.normal, profile.knowledge, owo_prefix)

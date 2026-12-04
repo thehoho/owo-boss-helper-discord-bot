@@ -1,3 +1,10 @@
+## v0.16.23-beta - Boss Leaderboards and Knowledge Timing
+
+- Rewrote the Neon weapon dex guide as copyable plain text, based on Pencilvester's notes.
+- Added daily guild boss standings and recorded one-ticket damage to `/boss-leaderboard`. The command defaults to the last completed Pacific day; `today:True` shows the current day.
+- Added global placement and the highest recorded one-ticket hit to daily boss reports. Local player totals and the global single-ticket record use unique readable battle logs, not the damage total printed in OwO Mail.
+- Knowledge prompts now require an OwO reply match or an exact battle-author match and skip obsolete switch prompts when another battle has already started.
+
 ## v0.16.22-beta - Compact Top.gg Vote Messages
 
 - Shortened the vote thank-you DM to the total votes, total points, and next-vote time.

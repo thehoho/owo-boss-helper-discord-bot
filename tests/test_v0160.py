@@ -510,10 +510,8 @@ class XPStoreTests(unittest.IsolatedAsyncioTestCase):
         snapshot = parse_team_xp_snapshot(TEAM_TEXT)
         assert snapshot is not None
         with tempfile.TemporaryDirectory() as directory:
-            cog = XPTools.__new__(XPTools)
-            cog.bot = SimpleNamespace()
+            cog = XPTools(SimpleNamespace())
             cog.store = XPReminderStore(Path(directory) / "xp.db")
-            cog.pending_by_channel = {}
             await cog.store.initialize()
             await cog.store.upsert(1, 42, enabled=True, interval=10)
 
@@ -566,7 +564,7 @@ class XPStoreTests(unittest.IsolatedAsyncioTestCase):
                 await cog.process_battle_result(
                     battle_message,
                     BattleResult("win", 9, 200),
-                    "You won | Streak: 9",
+                    "Member goes into battle!\nYou won | Streak: 9",
                 )
 
             self.assertIn("next win reaches 10", channel.send.await_args.args[0])
@@ -802,10 +800,8 @@ class XPStoreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_prompt_tie_and_restore_workflow_persists(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            cog = XPTools.__new__(XPTools)
-            cog.bot = SimpleNamespace()
+            cog = XPTools(SimpleNamespace())
             cog.store = XPReminderStore(Path(directory) / "xp.db")
-            cog.pending_by_channel = {}
             await cog.store.initialize()
             normal = (TeamMember(1, "snake", "AAA111"),)
             knowledge = (TeamMember(1, "snake", "KNO111"),)
@@ -832,31 +828,29 @@ class XPStoreTests(unittest.IsolatedAsyncioTestCase):
             with patch("cogs.xp_tools.get_guild_owo_prefix", AsyncMock(return_value="w")):
                 arm(100)
                 await cog.process_battle_result(
-                    battle_message(200), BattleResult("win", 9, 200), "You won | Streak: 9"
+                    battle_message(200), BattleResult("win", 9, 200), "Member goes into battle!\nYou won | Streak: 9"
                 )
                 self.assertTrue((await cog.store.get(1, 42)).awaiting_restore)
                 self.assertIn("ww KNO111 snake", channel.send.await_args.args[0])
 
-                arm(101)
+                arm(201)
                 await cog.process_battle_result(
-                    battle_message(201), BattleResult("tie", 9, 100), "Tie | Streak: 9"
+                    battle_message(300), BattleResult("tie", 9, 100), "Member goes into battle!\nTie | Streak: 9"
                 )
                 self.assertTrue((await cog.store.get(1, 42)).awaiting_restore)
                 self.assertEqual(channel.send.await_count, 1)
 
-                arm(102)
+                arm(301)
                 await cog.process_battle_result(
-                    battle_message(202), BattleResult("loss", 0, 50), "You lost | Streak: 0"
+                    battle_message(400), BattleResult("loss", 0, 50), "Member goes into battle!\nYou lost | Streak: 0"
                 )
                 self.assertFalse((await cog.store.get(1, 42)).awaiting_restore)
                 self.assertIn("ww AAA111 snake", channel.send.await_args.args[0])
 
     async def test_simple_reminders_work_without_any_weapon_presets(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            cog = XPTools.__new__(XPTools)
-            cog.bot = SimpleNamespace()
+            cog = XPTools(SimpleNamespace())
             cog.store = XPReminderStore(Path(directory) / "xp.db")
-            cog.pending_by_channel = {}
             await cog.store.initialize()
             await cog.store.upsert(1, 42, enabled=True, interval=10)
             profile = await cog.store.get(1, 42)
@@ -897,22 +891,22 @@ class XPStoreTests(unittest.IsolatedAsyncioTestCase):
             with patch("cogs.xp_tools.get_guild_owo_prefix", AsyncMock(return_value="w")):
                 await arm(100)
                 await cog.process_battle_result(
-                    battle_message(200), BattleResult("win", 9, 200), "You won | Streak: 9"
+                    battle_message(200), BattleResult("win", 9, 200), "Member goes into battle!\nYou won | Streak: 9"
                 )
                 switch_prompt = channel.send.await_args.args[0]
                 self.assertIn("Switch to your Knowledge weapons", switch_prompt)
                 self.assertNotIn("`ww ", switch_prompt)
                 self.assertTrue((await cog.store.get(1, 42)).awaiting_restore)
 
-                await arm(101)
+                await arm(201)
                 await cog.process_battle_result(
-                    battle_message(201), BattleResult("tie", 9, 100), "Tie | Streak: 9"
+                    battle_message(300), BattleResult("tie", 9, 100), "Member goes into battle!\nTie | Streak: 9"
                 )
                 self.assertEqual(channel.send.await_count, 1)
 
-                await arm(102)
+                await arm(301)
                 await cog.process_battle_result(
-                    battle_message(202), BattleResult("loss", 0, 50), "Lost | Streak: 0"
+                    battle_message(400), BattleResult("loss", 0, 50), "Member goes into battle!\nYou lost | Streak: 0"
                 )
                 restore_prompt = channel.send.await_args.args[0]
                 self.assertIn("Switch back to your normal weapons", restore_prompt)

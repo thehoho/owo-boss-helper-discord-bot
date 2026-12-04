@@ -21,6 +21,7 @@ The bot stores only the information needed to provide its features and operate s
 - Trusted guide-expert Discord user IDs and display names, plus published team-guide names, aliases, categories, displayed authors, summaries, optional full-guide text, ratings, composition, creator/editor IDs, and version history metadata.
 - Reported boss-ticket counts, update sources, last ticket activity times, and automatic expiration times.
 - Public OwO guild-boss message IDs and public `owobot.com` battle-log UUIDs used temporarily to deduplicate confirmed Top 10 ticket uses. The helper does not copy or store the full linked battle-log page.
+- Recorded boss-hit summaries can store the server ID, fighter's Discord ID, Pacific day, net boss HP removed, and public battle-log UUID for deduplication and leaderboards. Server-wide player standings are shown in that server; global standings show server names and public battle-log links. When the helper can verify the owner from the original OwO mailbox or Discord metadata, it can process the linked hits without storing the rest of the mail.
 - Configured Discord channel or thread IDs and message IDs used for cooldown alerts, daily boss reports, and ticket boards.
 - Per-server helper and OwO command-prefix settings.
 - Per-server daily totals of confirmed defeated and escaped guild bosses.

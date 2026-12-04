@@ -2965,8 +2965,9 @@ class BossGenerator(commands.Cog):
         if channel is None:
             return False
         embed = self.build_boss_daily_report_embed(cycle, defeated, escaped)
+        await self.add_boss_report_standings(embed, guild_id, cycle)
         try:
-            await channel.send(embed=embed)
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
             return True
         except (discord.Forbidden, discord.HTTPException) as exc:
             logger.warning(
@@ -2999,6 +3000,62 @@ class BossGenerator(commands.Cog):
         embed.add_field(name="Escaped (SKIP)", value=str(escaped), inline=True)
         return embed
 
+    def boss_win_standings(self, cycle: str) -> list[tuple[int, int, discord.Guild, int]]:
+        rows = []
+        for guild in getattr(self.bot, "guilds", ()):
+            config = self.cooldown_config.get(str(guild.id), {})
+            latest = self.latest_boss_report(config)
+            if config.get("boss_report_cycle") == cycle:
+                wins = int(config.get("boss_report_defeated") or 0)
+            elif latest is not None and latest[0] == cycle:
+                wins = latest[1]
+            else:
+                wins = int((config.get("boss_win_history") or {}).get(cycle) or 0)
+            if wins > 0:
+                rows.append((wins, guild, int(config.get("owo_lifetime_defeated") or 0)))
+        rows.sort(key=lambda row: (-row[0], row[1].id))
+        standings = []
+        rank, prior = 0, None
+        for position, (wins, guild, lifetime) in enumerate(rows, 1):
+            if wins != prior:
+                rank, prior = position, wins
+            standings.append((rank, wins, guild, lifetime))
+        return standings
+
+    async def add_boss_report_standings(
+        self, embed: discord.Embed, guild_id: int, cycle: str
+    ) -> None:
+        for rank, _, guild, _ in self.boss_win_standings(cycle):
+            if guild.id == guild_id:
+                embed.add_field(name="Global standing", value=f"🏆 **#{rank}** · See `/boss-leaderboard`", inline=False)
+                break
+        tracker = getattr(self.bot, "get_cog", lambda _: None)("TicketTracker")
+        highest_hit = getattr(tracker, "highest_recorded_hit", None)
+        if callable(highest_hit):
+            highest = await highest_hit(cycle, guild_id)
+            if highest:
+                embed.add_field(name="Highest recorded hit", value=highest, inline=False)
+
+    @app_commands.command(name="boss-leaderboard", description="See daily guild-boss wins and recorded one-ticket hits.")
+    @app_commands.guild_only()
+    async def boss_leaderboard(self, interaction: discord.Interaction, today: bool = False) -> None:
+        await interaction.response.defer()
+        cycle = current_boss_report_cycle()
+        if not today:
+            cycle = (date.fromisoformat(cycle) - timedelta(days=1)).isoformat()
+        rows = self.boss_win_standings(cycle)
+        standings = []
+        for rank, wins, guild, lifetime in rows[:10]:
+            name = discord.utils.escape_markdown(guild.name.replace("\n", " "))[:60]
+            total = f" · {lifetime:,} lifetime" if lifetime else ""
+            standings.append(f"**#{rank}** {name} — **{wins:,}** defeated{total}")
+        embed = discord.Embed(title=f"Guild Boss Leaderboard · {cycle}", color=0x5865F2)
+        embed.description = "\n".join(standings) or "No recorded defeats for this Pacific day."
+        tracker = self.bot.get_cog("TicketTracker")
+        if tracker is not None:
+            await tracker.add_damage_standings(embed, cycle, interaction.guild_id)
+        await interaction.followup.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
     @staticmethod
     def latest_boss_report(config: dict[str, Any]) -> tuple[str, int, int] | None:
         report = config.get("boss_report_latest")
@@ -3029,14 +3086,11 @@ class BossGenerator(commands.Cog):
             )
             return
         cycle, defeated, escaped = report
+        embed = self.build_boss_daily_report_embed(cycle, defeated, escaped, title="Latest Guild Boss Report")
+        await self.add_boss_report_standings(embed, guild.id, cycle)
         await safe_reply(
             message,
-            embed=self.build_boss_daily_report_embed(
-                cycle,
-                defeated,
-                escaped,
-                title="Latest Guild Boss Report",
-            ),
+            embed=embed,
             mention_author=False,
         )
 
@@ -3120,6 +3174,11 @@ class BossGenerator(commands.Cog):
             "defeated": defeated,
             "escaped": escaped,
         }
+        history = config.setdefault("boss_win_history", {})
+        if defeated:
+            history[previous] = defeated
+        for old_cycle in sorted(history)[:-14]:
+            del history[old_cycle]
         if config.get("boss_report_channel_id"):
             sent = await self.send_boss_daily_report(
                 guild_id,
@@ -3800,6 +3859,12 @@ class BossGenerator(commands.Cog):
             return
 
         status_text = extract_all_text_from_raw(data)
+        lifetime_match = re.search(r"\b(\d[\d,]*)[\s*`]*defeated\b(?! by)", status_text, re.I)
+        if lifetime_match:
+            lifetime = int(lifetime_match.group(1).replace(",", "") or 0)
+            if lifetime > int(config.get("owo_lifetime_defeated") or 0):
+                config["owo_lifetime_defeated"] = lifetime
+                save_cooldown_config(self.cooldown_config)
         outcome = detect_boss_outcome(status_text)
         if outcome is not None:
             # A completed status may be a newer replacement message. Let the
