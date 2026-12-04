@@ -628,6 +628,9 @@ class TicketStore:
                 str(row["name"])
                 for row in connection.execute("PRAGMA table_info(ticket_status)")
             }
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ticket_status_user ON ticket_status(user_id)"
+            )
             if "account_username" not in ticket_status_columns:
                 connection.execute(
                     "ALTER TABLE ticket_status "
@@ -775,6 +778,10 @@ class TicketStore:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_ticket_battle_events_detected "
                 "ON ticket_battle_events(detected_at)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ticket_battle_events_uuid "
+                "ON ticket_battle_events(battle_uuid)"
             )
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS boss_hit_records (
@@ -1714,6 +1721,7 @@ class TicketStore:
     ) -> tuple[list[AutoTicketUpdate], bool, int]:
         now = int(time.time())
         cycle = current_pacific_date().isoformat()
+        reset_epoch = pacific_midnight_timestamp(date.fromisoformat(cycle))
         with self._connect() as connection:
             self._normalize_guild_cycle_sync(connection, guild_id, cycle)
             observed = connection.execute(
@@ -1756,7 +1764,10 @@ class TicketStore:
                         """,
                         (guild_id, boss_message_id, user_id, battle_uuid, now),
                     )
-                    if cursor.rowcount > 0:
+                    if cursor.rowcount > 0 and connection.execute(
+                        "SELECT 1 FROM ticket_battle_events WHERE battle_uuid = ? AND guild_id <> ? LIMIT 1",
+                        (battle_uuid, guild_id),
+                    ).fetchone() is None:
                         new_by_user.setdefault(user_id, []).append(battle_uuid)
 
             # Observations and battle UUIDs are durable across restarts, so a UUID is
@@ -1765,15 +1776,23 @@ class TicketStore:
             updates: list[AutoTicketUpdate] = []
             stale_after = now + STALE_ENTRY_SECONDS
             for user_id, new_uuids in new_by_user.items():
-                status = connection.execute(
+                statuses = connection.execute(
                     """
-                    SELECT tickets
-                    FROM ticket_status
-                    WHERE guild_id = ? AND user_id = ?
+                    SELECT s.guild_id, s.tickets, s.updated_at, s.cycle_date
+                    FROM ticket_status s
+                    WHERE s.user_id = ? AND (s.stale_after = 0 OR s.stale_after > ?)
+                      AND NOT EXISTS (
+                        SELECT 1 FROM ticket_blocked_users b
+                        WHERE b.guild_id = s.guild_id AND b.user_id = s.user_id
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM ticket_tracking_preferences p
+                        WHERE p.guild_id = s.guild_id AND p.user_id = s.user_id AND p.enabled = 0
+                      )
                     """,
-                    (guild_id, user_id),
-                ).fetchone()
-                if status is None:
+                    (user_id, now),
+                ).fetchall()
+                if not statuses:
                     continue
                 if connection.execute(
                     "SELECT 1 FROM ticket_blocked_users WHERE guild_id = ? AND user_id = ?",
@@ -1790,24 +1809,33 @@ class TicketStore:
                 if preference is not None and not bool(int(preference["enabled"])):
                     continue
 
-                previous = max(0, min(MAX_TICKETS, int(status["tickets"])))
-                new_tickets = max(0, previous - len(new_uuids))
-                connection.execute(
+                def current_count(row: sqlite3.Row) -> int:
+                    if row["cycle_date"] != cycle:
+                        return MAX_TICKETS
+                    return max(0, min(MAX_TICKETS, int(row["tickets"])))
+
+                # A manual check in any participating server can be newer than
+                # another board's saved count. At equal timestamps, don't
+                # resurrect tickets from a higher snapshot.
+                baseline = max(
+                    statuses,
+                    key=lambda row: (
+                        int(row["updated_at"]) if row["cycle_date"] == cycle else reset_epoch,
+                        -current_count(row),
+                    ),
+                )
+                new_tickets = max(0, current_count(baseline) - len(new_uuids))
+                connection.executemany(
                     """
                     UPDATE ticket_status
                     SET tickets = ?, updated_at = ?, cycle_date = ?,
                         last_activity_at = ?, stale_after = ?, last_source = 'boss_hit'
                     WHERE guild_id = ? AND user_id = ?
                     """,
-                    (
-                        new_tickets,
-                        now,
-                        cycle,
-                        now,
-                        stale_after,
-                        guild_id,
-                        user_id,
-                    ),
+                    [
+                        (new_tickets, now, cycle, now, stale_after, int(row["guild_id"]), user_id)
+                        for row in statuses
+                    ],
                 )
                 connection.executemany(
                     """
@@ -1817,14 +1845,15 @@ class TicketStore:
                     """,
                     [(guild_id, value) for value in new_uuids],
                 )
-                updates.append(
+                updates.extend(
                     AutoTicketUpdate(
-                        guild_id=guild_id,
+                        guild_id=int(row["guild_id"]),
                         user_id=user_id,
-                        previous_tickets=previous,
+                        previous_tickets=current_count(row),
                         tickets=new_tickets,
                         hits_applied=len(new_uuids),
                     )
+                    for row in statuses
                 )
             return updates, initialized, total_visible
 
@@ -2843,19 +2872,22 @@ class TicketTracker(commands.Cog):
         if not updates:
             return
 
-        self.invalidate_board_cache(guild_id)
-        if await self.store.get_config(guild_id) is not None:
-            self.queue_board_refresh(guild_id)
+        for target_guild_id in {update.guild_id for update in updates}:
+            self.invalidate_board_cache(target_guild_id)
+            if await self.store.get_config(target_guild_id) is not None:
+                self.queue_board_refresh(target_guild_id)
         for update in updates:
-            result = await self.apply_ticket_nickname(
-                guild_id,
-                update.user_id,
-                update.tickets,
-            )
+            async with self.nickname_user_lock(update.guild_id, update.user_id):
+                latest = await self.store.get_status(update.guild_id, update.user_id)
+                result = "not-tracked"
+                if latest is not None:
+                    result = await self._apply_ticket_nickname_unlocked(
+                        update.guild_id, update.user_id, latest.tickets,
+                    )
             logger.info(
                 "Auto-updated boss tickets for user %s in guild %s: %s/3 -> %s/3 from %s new battle log(s); nickname=%s",
                 update.user_id,
-                guild_id,
+                update.guild_id,
                 update.previous_tickets,
                 update.tickets,
                 update.hits_applied,

@@ -2763,7 +2763,7 @@ class BossGenerator(commands.Cog):
                 f"look up members with `{boss_lookup}`. Managers use `{boss_settings}` "
                 "or `/boss-ticket-manage`. Members use the board's **My settings**, "
                 f"`{boss_nickname}`, or `/boss-ticket-nickname`. Top 10 battle logs "
-                "automatically reconcile tracked hits; inactive entries expire after 48 hours. "
+                "automatically update your existing ticket counts across servers; inactive entries expire after 48 hours. "
                 "Managers place the persistent board in a text channel or thread with "
                 "/boss-ticket-channel."
             ),

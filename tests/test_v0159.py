@@ -3,10 +3,14 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from cogs.bot_info import BOT_VERSION
 from cogs.ticket_tracker import (
     TicketStore,
+    TicketTracker,
+    AutoTicketUpdate,
     extract_top10_battle_logs,
     is_ticket_command,
 )
@@ -92,8 +96,60 @@ class FirstSnapshotHitTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(status)
             self.assertEqual(status.tickets, 3)
 
+    async def test_hit_in_untracked_source_syncs_existing_servers_and_deduplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "tickets.db"
+            store = TicketStore(database)
+            await store.initialize()
+            for guild_id in (1, 2, 3):
+                await store.upsert_status(guild_id, 42, "Member", "member", 3)
+            await store.upsert_status(1, 99, "Other", "other", 3)
+            await store.set_ticket_tracking_allowed(3, 42, False)
+            battle_uuid = "483ee741-5dbf-4aa8-acdc-a8dd9a4e5914"
+            updates, _, _ = await store.record_boss_snapshot(4, 10, 100, {42: {battle_uuid}})
+            self.assertEqual({update.guild_id: update.tickets for update in updates}, {1: 2, 2: 2})
+            self.assertIsNone(await store.get_status(4, 42))
+            self.assertEqual((await store.get_status(3, 42)).tickets, 3)
+            self.assertEqual((await store.get_status(1, 99)).tickets, 3)
+
+            restarted = TicketStore(database)
+            await restarted.initialize()
+            repeated, _, _ = await restarted.record_boss_snapshot(5, 20, 200, {42: {battle_uuid}})
+            self.assertEqual(repeated, [])
+            self.assertEqual((await restarted.get_status(2, 42)).tickets, 2)
+
+    async def test_freshest_count_is_shared_without_reviving_stale_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = TicketStore(Path(directory) / "tickets.db")
+            await store.initialize()
+            for guild_id, tickets in ((1, 3), (2, 2), (3, 0)):
+                await store.upsert_status(guild_id, 42, "Member", "member", tickets)
+            with store._connect() as connection:
+                connection.execute("UPDATE ticket_status SET updated_at=updated_at-1 WHERE guild_id=1")
+                connection.execute("UPDATE ticket_status SET stale_after=1 WHERE guild_id=3")
+            updates, _, _ = await store.record_boss_snapshot(1, 10, 100, {42: {"hit-a"}})
+            self.assertEqual({update.guild_id: update.tickets for update in updates}, {1: 1, 2: 1})
+            self.assertEqual((await store.get_status(3, 42)).tickets, 0)
+
+    async def test_snapshot_refreshes_destination_boards_and_nicknames(self) -> None:
+        cog = TicketTracker(SimpleNamespace())
+        cog.store = SimpleNamespace(
+            record_boss_snapshot=AsyncMock(return_value=(
+                [AutoTicketUpdate(1, 42, 3, 2, 1), AutoTicketUpdate(2, 42, 3, 2, 1)], False, 1,
+            )),
+            get_config=AsyncMock(return_value=(10, [100])),
+            get_status=AsyncMock(return_value=SimpleNamespace(tickets=2)),
+        )
+        cog.invalidate_board_cache = Mock()
+        cog.queue_board_refresh = Mock()
+        cog._apply_ticket_nickname_unlocked = AsyncMock(return_value="updated")
+        await cog.process_boss_snapshot(4, 40, 400, "")
+        self.assertEqual({call.args[0] for call in cog.queue_board_refresh.call_args_list}, {1, 2})
+        self.assertEqual({call.args for call in cog._apply_ticket_nickname_unlocked.await_args_list},
+                         {(1, 42, 2), (2, 42, 2)})
+
     def test_public_version(self) -> None:
-        self.assertEqual(BOT_VERSION, "0.16.24-beta")
+        self.assertEqual(BOT_VERSION, "0.16.25-beta")
 
 
 if __name__ == "__main__":

@@ -1,3 +1,8 @@
+## v0.16.25-beta - Cross-server boss-ticket updates
+
+- A newly observed Top 10 battle log updates the player's existing tracked ticket counts across servers, even if the source server has no ticket entry for that player.
+- Duplicate logs do not deduct again. Untracked, paused, blocked, and expired entries are not added or revived.
+
 ## v0.16.24-beta - Leaderboard Menu and Grinding Reports
 
 - Added `h leaderboard` and `h boss leaderboard`, with five selectable rankings, a day toggle, and scroll icons for battle logs.
