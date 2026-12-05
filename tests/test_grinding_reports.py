@@ -173,6 +173,31 @@ class GrindingReportsTests(unittest.TestCase):
 
 
 class BossMenuTests(unittest.IsolatedAsyncioTestCase):
+    async def test_final_card_recovers_null_damage_without_touching_tickets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = TicketStore(Path(directory) / "boss.db")
+            await store.initialize()
+            now = int(datetime(2026, 12, 4, 12, tzinfo=PACIFIC).timestamp())
+            owner, uuid = 123456789012345, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+            card = ("## Guild Boss Defeated!\nTop 10 Damage Dealt\n"
+                    f"**`1`** `69,081` <@{owner}> [📜](https://owobot.com/battle-log?uuid={uuid})\nRewards")
+            with store._connect() as db:
+                db.execute("INSERT INTO ticket_battle_events VALUES (1, 2, ?, ?, ?, 1)", (owner, uuid, now - 60))
+                db.execute("INSERT INTO boss_hit_records VALUES (?, 1, ?, NULL, NULL, ?)", (uuid, owner, now))
+            self.assertEqual(store.save_final_boss_card_scores(2, 3, card, now), 0)
+            self.assertEqual(store.save_final_boss_card_scores(1, 3, card, now), 1)
+            self.assertEqual(store.save_final_boss_card_scores(1, 3, card, now), 0)
+            api = SimpleNamespace(fetch_battle_log_hp=AsyncMock(return_value=None))
+            tracker = TicketTracker(SimpleNamespace(get_cog=lambda _: api))
+            tracker.store = store
+            with patch("cogs.ticket_tracker.time.time", return_value=now):
+                await tracker.import_boss_hits()
+                await tracker.import_boss_hits()
+            self.assertEqual(tuple(store.run_hit_query("SELECT damage, cycle FROM boss_hit_records")[0]),
+                             (69081, "2026-12-04"))
+            self.assertEqual(store.run_hit_query("SELECT applied FROM ticket_battle_events")[0][0], 1)
+            api.fetch_battle_log_hp.assert_awaited_once_with(uuid)
+
     async def test_public_hit_is_recovered_without_enabling_ticket_tracking_or_private_mail(self):
         with tempfile.TemporaryDirectory() as directory:
             store = TicketStore(Path(directory) / "boss.db")

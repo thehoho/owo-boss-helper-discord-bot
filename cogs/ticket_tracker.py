@@ -389,6 +389,35 @@ def extract_top10_battle_logs(text: str) -> dict[int, set[str]]:
     return result
 
 
+def extract_final_single_ticket_scores(text: str) -> dict[str, tuple[int, int]]:
+    """Read final card damage only when one fighter row maps to exactly one link."""
+    if not re.search(r"(?im)^[^\n]*\bGuild Boss Defeated![* \t]*$", text):
+        return {}
+    visible = extract_top10_battle_logs(text)
+    section = re.split(r"(?i)top 10 damage dealt", text, maxsplit=1)[-1]
+    section = re.split(r"(?i)\brewards\b", section, maxsplit=1)[0]
+    scores: dict[str, tuple[int, int]] = {}
+    repeated: set[str] = set()
+    for line in section.splitlines():
+        row = re.fullmatch(
+            r"\s*(?:10|[1-9])[ \t]+(\d{1,3}(?:,\d{3})+|\d{1,9})[ \t]+<@!?(\d{15,22})>[ \t]+(.+?)\s*",
+            line.replace("`", "").replace("*", ""),
+        )
+        if not row:
+            continue
+        damage, user_id = int(row[1].replace(",", "")), int(row[2])
+        links = BATTLE_LOG_UUID_RE.findall(row[3])
+        if len(links) != 1 or not 0 < damage <= 1_000_000_000:
+            continue
+        uuid = links[0].lower()
+        if visible.get(user_id) != {uuid}:
+            continue
+        if uuid in scores:
+            repeated.add(uuid)
+        scores[uuid] = (user_id, damage)
+    return {uuid: row for uuid, row in scores.items() if uuid not in repeated}
+
+
 def _walk_text(value: Any, chunks: list[str], seen: set[int]) -> None:
     if value is None:
         return
@@ -802,10 +831,37 @@ class TicketStore:
                     user_id INTEGER NOT NULL, detected_at INTEGER NOT NULL
                 )
             """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS boss_card_hit_evidence (
+                    battle_uuid TEXT PRIMARY KEY, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                    cycle TEXT NOT NULL, damage INTEGER NOT NULL, card_message_id INTEGER NOT NULL,
+                    observed_at INTEGER NOT NULL
+                )
+            """)
 
     def run_hit_query(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
         with self._connect() as connection:
             return connection.execute(sql, args).fetchall()
+
+    def save_final_boss_card_scores(self, guild_id: int, card_message_id: int, text: str, card_at: int) -> int:
+        scores = extract_final_single_ticket_scores(text)
+        if not scores:
+            return 0
+        day = current_pacific_date(datetime.fromtimestamp(card_at, tz=PACIFIC))
+        first_seen = max(card_at - 7200, pacific_midnight_timestamp(day))
+        last_seen = min(card_at + 60, pacific_midnight_timestamp(day + timedelta(days=1)) - 1)
+        with self._connect() as connection:
+            before = connection.total_changes
+            connection.executemany(
+                """INSERT OR IGNORE INTO boss_card_hit_evidence
+                   SELECT e.battle_uuid, e.guild_id, e.user_id, ?, ?, ?, ?
+                   FROM ticket_battle_events e
+                   WHERE e.battle_uuid=? AND e.guild_id=? AND e.user_id=?
+                     AND e.detected_at BETWEEN ? AND ?""",
+                ((day.isoformat(), damage, card_message_id, card_at, uuid, guild_id, user_id, first_seen, last_seen)
+                 for uuid, (user_id, damage) in scores.items()),
+            )
+            return connection.total_changes - before
 
     def save_mail_hit_links(
         self, guild_id: int, owner_id: int, timestamp: int,
@@ -1678,6 +1734,7 @@ class TicketStore:
                 "DELETE FROM ticket_boss_observations WHERE last_seen_at < ?",
                 (retention_cutoff,),
             )
+            connection.execute("DELETE FROM boss_card_hit_evidence WHERE observed_at < ?", (retention_cutoff,))
         return [
             TicketStatus(
                 guild_id=int(row["guild_id"]),
@@ -2862,6 +2919,10 @@ class TicketTracker(commands.Cog):
             message_id,
             hits,
         )
+        if "guild boss defeated!" in text.casefold() and hits:
+            await asyncio.to_thread(
+                self.store.save_final_boss_card_scores, guild_id, message_id, text, int(time.time()),
+            )
         if initialized:
             logger.info(
                 "Initialized guild-boss ticket observation for guild %s message %s with %s visible log(s)",
@@ -2921,17 +2982,21 @@ class TicketTracker(commands.Cog):
                      AND NOT EXISTS (SELECT 1 FROM ticket_battle_events e
                          WHERE e.guild_id = m.guild_id AND e.battle_uuid = m.battle_uuid)
                )
-               SELECT e.battle_uuid, e.guild_id, e.user_id, e.detected_at, e.public_hit
+               SELECT e.battle_uuid, e.guild_id, e.user_id, e.detected_at, e.public_hit,
+                      f.damage AS card_damage, f.cycle AS card_cycle
                FROM candidates e
                LEFT JOIN boss_hit_records r ON r.battle_uuid = e.battle_uuid
                LEFT JOIN ticket_tracking_preferences p
                    ON p.guild_id=e.guild_id AND p.user_id=e.user_id
-               WHERE r.battle_uuid IS NULL OR (r.attempted_at < ? AND (
+               LEFT JOIN boss_card_hit_evidence f ON e.public_hit=1 AND f.battle_uuid=e.battle_uuid
+                   AND f.guild_id=e.guild_id AND f.user_id=e.user_id
+               WHERE r.battle_uuid IS NULL OR (r.damage IS NULL AND f.damage IS NOT NULL)
+                   OR (r.attempted_at < ? AND (
                    r.damage IS NULL OR (e.public_hit=1 AND p.enabled=0 AND r.damage=0 AND r.cycle IS NULL
                        AND NOT EXISTS (SELECT 1 FROM ticket_blocked_users b
                            WHERE b.guild_id=e.guild_id AND b.user_id=e.user_id))
                ))
-               ORDER BY e.detected_at DESC LIMIT 6""",
+               ORDER BY (f.damage IS NOT NULL) DESC, e.detected_at DESC LIMIT 6""",
             (now - 86_400, now - 172_800, now - 1800),
         )
         for row in rows:
@@ -2952,6 +3017,8 @@ class TicketTracker(commands.Cog):
                     damage = max(0, sum(log.initial_hp) - sum(log.final_hp))
                 else:
                     damage = 0
+            elif not excluded and row["card_damage"] is not None:
+                cycle, damage = row["card_cycle"], row["card_damage"]
             await asyncio.to_thread(
                 self.store.run_hit_query,
                 """INSERT INTO boss_hit_records (battle_uuid, guild_id, user_id, cycle, damage, attempted_at)

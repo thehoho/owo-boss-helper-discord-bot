@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from cogs.boss_generator import BossGenerator
 from cogs.neon_weapons import NeonWeapons
-from cogs.ticket_tracker import TicketTracker, boss_mail_logs
+from cogs.ticket_tracker import TicketTracker, boss_mail_logs, extract_final_single_ticket_scores
 from cogs.xp_tools import BattleResult, PendingBattle, XPTools, parse_battle_result
 
 
@@ -91,11 +91,21 @@ class BossDamageImportTests(unittest.IsolatedAsyncioTestCase):
         api = NS(fetch_battle_log_hp=AsyncMock(return_value=log))
         tracker = TicketTracker(NS(get_cog=Mock(return_value=api)))
         tracker.store = NS(run_hit_query=Mock(side_effect=[
-            [{"battle_uuid": uuid, "guild_id": 1, "user_id": 2, "detected_at": hit_at + 60, "public_hit": 1}], [],
+            [{"battle_uuid": uuid, "guild_id": 1, "user_id": 2, "detected_at": hit_at + 60, "public_hit": 1,
+              "card_damage": 9900, "card_cycle": "2026-12-04"}], [],
         ]))
         await tracker.import_boss_hits()
         self.assertEqual(tracker.store.run_hit_query.call_args.args[1][:5],
                          (uuid, 1, 2, "2026-12-04", 1100))
+
+    def test_only_unambiguous_final_card_rows_are_fallback_evidence(self):
+        a, b, c = (f"{x*8}-{x*4}-{x*4}-{x*4}-{x*12}" for x in "abc")
+        log = lambda uuid: f"[`📜`](https://owobot.com/battle-log?uuid={uuid})"
+        card = ("## <:yay:123456789012345> Guild Boss Defeated!\n### Top 10 Damage Dealt\n"
+                f"**`1   `** ` 69,081` <@123456789012345> {log(a)}\n"
+                f"**`2   `** ` 58,871` <@123456789012346> {log(b)} {log(c)}\nRewards")
+        self.assertEqual(extract_final_single_ticket_scores(card), {a: (123456789012345, 69081)})
+        self.assertEqual(extract_final_single_ticket_scores(card.replace("Guild Boss Defeated!", "A Guild Boss Appeared!")), {})
 
     def test_mail_deduplicates_multiple_logs_and_requires_exact_clan(self):
         uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"

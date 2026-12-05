@@ -1,3 +1,7 @@
+## v0.16.30-beta - Boss card damage fallback
+
+- When an OwO battle log is unavailable, the leaderboard can count the damage from a defeated boss card if the fighter's row has exactly one linked ticket.
+
 ## v0.16.29-beta - Boss leaderboard and team XP fixes
 
 - Public boss-card hits count even when ticket tracking is off. Ticket counts and nickname preferences are unchanged.
