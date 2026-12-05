@@ -1,0 +1,744 @@
+# OwO Boss Helper reference
+
+A community Discord bot for OwO guild-boss fights. It generates Neon battle commands, tracks guild-boss timing, saves reusable teams with exact weapon IDs, scans Neon weapon pages for dex queues, maintains a public animal Dex catalog, publishes trusted expert team guides, and maintains a per-server boss-ticket board.
+
+Developed and maintained by **Hassaan**.
+
+Use `H about` or `/about` inside Discord for the public project profile.
+
+The default helper prefix is `h`. A server manager can change it with `/helper-prefix` or `H prefix <new prefix>`. Run `/setup-guide` after changing it; examples shown by the bot automatically use that server's current prefix.
+
+> Independent community project. Not affiliated with Discord, OwO Bot, or NeonUtil.
+
+## Features
+
+### Boss command generator
+
+- Automatically reacts to `owo boss i` and `w boss i`.
+- Reads all three boss pages in OwO's visible `1/3 → 2/3 → 3/3` order.
+- Extracts current HP from each individual boss image using bundled digit templates.
+- Generates the finished Neon battle command as normal inline-code text for easier mobile copying.
+- Handles two or more touching HP digits, including three-digit groups such as `444` and `744`, and validates suspicious readings.
+- Uses current Bleeding Gaze blueprint ordering with Weapon Cost last.
+
+### Guild-boss tracking
+
+- Detects newly appeared guild bosses.
+- Tracks only the latest active guild-boss message.
+- Uses gateway edits immediately and polls the latest message once per minute as a bounded fallback.
+- Shows the active boss's escape time using Discord timestamps.
+- Reconciles stale active-boss state before responding to status checks, ignoring late OwO cards and marking unavailable tracked messages as unconfirmed.
+- Starts a five-minute cooldown only after a defeat.
+- Marks the guild ready immediately after an escape.
+- Sends cooldown-complete alerts.
+- Persists configured channels and active watcher state across restarts.
+- Includes duplicate outcome protection and per-guild request locking.
+- Posts new-boss announcements without pinging decision roles or individual members.
+- Sends a persistent fighter-role alert once when an active boss is marked HIT.
+- Posts a daily confirmed HIT/SKIP outcome report at the Pacific-midnight reset in a manager-configured channel.
+- Persists up to seven failed daily reports for retry instead of discarding counts during a temporary Discord/channel failure.
+- Keeps the latest completed daily totals per server and reposts them with `H boss report`.
+- Adds one stable random usable custom emoji from the current server when a helper marks an active boss HIT or SKIP; servers without a usable custom emoji keep a plain sticky.
+
+### Personal boss notifications
+
+- Use `/boss-notify`, `H boss notify`, or compact `Hboss notify` to view and manage private alerts in a server.
+- Set recurring minimums with `H boss notify ws 175`, `H boss notify wc 4`, `H boss notify bwc 3`, or `H boss notify xp 20k`.
+- Use `H boss notify x2` for any doubled reward; use `WS X2`, `WC X2`, `BWC X2`, or `XP X2` after `H boss notify` to target one doubled reward. Use `H boss notify end` for defeated-or-escaped alerts.
+- Add `current` for a one-boss rule, such as `H boss notify end current`; if no boss is active, it applies to the next boss.
+- Disable one rule with `H boss notify xp off`, or every alert in that server with `H boss notify off`.
+- Rules use minimum thresholds and are ORed: one matching rule is enough, and one combined reward DM is sent per boss.
+- The first alert requires an explicit confirmation button and a successful test DM. No rule is saved if DMs are blocked.
+
+### Team templates
+
+- Saves up to 100 personal templates per Discord user.
+- Paginates the `HT` template selector in groups of 25 while direct shortcuts such as `HT73` continue to open a known slot immediately.
+- Stores stable slot numbers from 1–100.
+- Preserves animal positions and exact six-character weapon IDs.
+- Reads animal identity from the OwO emoji alias rather than a renameable nickname.
+- Normalizes standard aliases such as `gfish → fish`, `gspider → spider`, and `hlizard → lizard`.
+- Preserves unknown custom-pet aliases exactly.
+- Supports confirmation-safe Smart replace for the active team, Team 1, or Team 2; accepts both `setteam 1/2` and `teams 1/2`, and re-fetches button-edited OwO messages before planning.
+- Keeps full-packet All commands and Exact reset available.
+- Guides users one command at a time, waits for OwO's response, and pauses only when the next step shares the same team or weapon cooldown.
+- Starts mixed plans with a required weapon correction after the team scan, then interleaves team edits and weapon equips where possible to use cooldown windows efficiently.
+- Alternates weapon equips `ww` / `wuse` / `ww` in Smart replace, Exact reset, and the full **All commands** packet.
+- Equips every saved weapon by the saved animal identifier, such as `ww ALGOB8 snail`, instead of relying on a changeable team position.
+- Supports concurrent guided sessions by server, channel, and user.
+- Handles already-present animals, occupied positions, missing weapons, retries, skips, and cancellations.
+- Can optionally clean completed command messages when the bot has **Manage Messages**.
+
+### Random number helper
+
+- Rolls an inclusive whole number with `/rng` or prefix commands such as `HRNG 1M` and `HRNG 100K, 2.5M`.
+- Accepts full integers plus K, M, B, and T abbreviations without floating-point rounding.
+- Treats one value as the maximum with a default minimum of 1 and posts successful results as digits only.
+
+### TapDeck Lite Android card
+
+- Opens with `H Grind`, `H TapDeck`, or `/tapdeck`, respecting each server's custom helper prefix.
+- Uses the app’s Google Play listing as the only installation path, with no runtime GitHub release lookup.
+- Describes the current 40-key deck, appearance customization, global and per-key timing controls, guarded slash-command support, and optional 24-hour clipboard history.
+- States Google Play's no-data-collected-or-shared declaration, the app's offline design, zero-permission manifest, and private local storage.
+- Records that the demonstrated one-tap/one-command workflow was shared with OwO's staff team and confirmed as allowed under the rules at the time, while keeping current-rules responsibility explicit.
+
+### Public animal Dex catalog
+
+- Watches strict animal-Dex responses from the official OwO bot ID and stores public game facts in `animal_dex.db`.
+- Stores animal names, ranks, aliases, global caught totals, economy values, six base stats, descriptions, and public image/emoji metadata.
+- Deliberately does not store the requesting member's personal zoo count, original command content, or source message/channel/server IDs.
+- Seeds all 173 Special/event animals from the checked-in OwO Wiki catalog and learns newer official OwO responses as they are seen.
+- Searches with `H animal dex <animal>`, `HAD <animal>`, or `/animal-dex`. The existing `H dex` command remains reserved for Neon's weapon-dex queue.
+- Learns ordinary official OwO Dex responses silently. It does not reply to a member's OwO Dex command or refusal, avoiding duplicate output beside dedicated Dex bots.
+- Shows a compact explicit result with copyable aliases and the official HP/ATT/PR then WP/MAG/MR stat layout.
+
+### Team guides
+
+- The bot owner grants or revokes global trusted-expert access with `/guide-expert`.
+- Trusted experts create guides with `/team-guide-create` and revise them with `/team-guide-edit`.
+- The private editor uses Discord modals and buttons for guide basics, unique aliases, displayed authors, viability, ease of creation, an optional detailed full guide, and all three composition slots. General categories prioritize **Boss**, **Streak**, and **Breaker**; a guide can belong to several categories.
+- Summaries, full guides, and slot notes support Discord Markdown plus direct emoji variables such as `{fish}`, `{pdagger}`, `{lifesteal}`, `{wp_stat}`, and `{legendary}`. The original `{w...}`, `{fp...}`, `{a...}`, `{s...}`, and `{r...}` prefixes remain optional for disambiguation.
+- The editor includes a private **Emoji variables** reference, resolves known variables during **Preview**, and warns about unknown variables without deleting their text.
+- Composition slots keep the level, animal emoji/name, animal rank, up to three weapon specifications, passives, and weapon ranks on one compact row; optional notes render below it using the same checked-in emoji catalogs and guide variables.
+- Search aliases are globally unique, edits increment the guide version, and the last editor is recorded.
+- Everyone can browse categories first with `H guide` or `/team-guide`, then choose a team inside that category. Direct searches by name, weapon alias, category, or displayed author still work with `H guide <query>` or `/team-guide`, and an expert's optional **Full guide** opens privately.
+
+### Boss-ticket board
+
+- Watches explicit ticket checks:
+  - `owo boss t`
+  - `owo boss ticket`
+  - `w boss t`
+  - `w boss ticket`
+- Associates each OwO response with the requesting Discord user.
+- Stores reported `0/3`–`3/3` counts per server.
+- Maintains one persistent board in a configured text channel or accessible Discord thread.
+- Shows display name, exact Discord account username, numeric user ID, ticket count, update time, and next replenishment.
+- Keeps the persistent board and manual ticket-list responses in a single Discord message, with Previous and Next buttons for large lists. Pages contain up to 15 entries so custom ticket emoji markup remains safely within Discord embed limits.
+- Keeps the configured board sticky by sending a fresh replacement first and deleting the previous board afterward.
+- Caches the complete ticket snapshot used by Previous, Next, Text view, and Ping view, so page switching performs no Discord member lookups.
+- Coalesces bursts of ticket updates into a single background sticky-board replacement.
+- Updates stored names from the member who actually ran the ticket command instead of scanning or loading the full server member list.
+- Provides a visual ticket management panel for server managers, including remove, block tracking, and unblock actions.
+- Supports optional per-server ticket markers in member nicknames, disabled by default and managed through `HBS`.
+- Uses explicit per-member opt-in: enabling the server feature does not change any nickname until that member enables their own marker.
+- Gives every member private controls to enable or disable their marker, remove their current board entry, stop ticket tracking completely, or resume it later.
+- Adds a functional action reaction under successful ticket commands: `🏷️` enables the member's marker and `🔕` disables it.
+- Adds a persistent **My settings** button to ticket boards plus `/boss-ticket-nickname`, `H boss nickname`, and `HBN`.
+- Safely restores managed nicknames when markers are disabled, a member opts out, or a ticket entry is removed or blocked.
+- Supports paginated managed user selection for servers with more than 25 tracked or blocked users.
+- Uses `America/Los_Angeles` so Pacific daylight-saving changes are handled automatically.
+- Supports manual list display and board refresh commands.
+- Reads Components V2 ticket responses from both message-create and message-edit events, with a bounded raw-message fallback only after an explicit ticket request.
+- Watches the public Top 10 section of the active OwO guild-boss card and subtracts one ticket for every newly observed public battle-log UUID, but only for members already on that server's ticket list.
+- Deduplicates public battle logs permanently during their short retention window, supports two or three hits by the same member, and never allows a count below `0/3`.
+- Keeps manual `w boss t` / `owo boss t` results authoritative and reminds members outside the visible Top 10 to update manually.
+- Removes entries after 48 hours without a manual check or confirmed Top 10 hit while preserving block, tracking, and nickname preferences.
+- Adds `HBT <name, username, mention, or ID>` for fast current-ticket lookups without loading server members.
+- Loads 311 configured Discord emojis on startup: six UI emojis, 55 standard animals, 173 Special/event animals, 29 weapons, 28 passives, 14 animal-rank icons, and six official base-stat icons.
+- Crops transparent padding and scales static game artwork to fill the Discord emoji canvas. Revised internal remote names allow the corrected game set to upload without deleting the previous working set.
+- Keeps Patreon and Custom Patreon animals in the learned Dex database instead of bulk-uploading their open-ended artwork catalog as application emojis.
+
+### Neon weapon dex helper
+
+The helper can watch public NeonUtil weapon inventory pages from Neon bot ID `851436490415931422`. When Neon shows **M** / max possible quality on a weapon row, the helper stores that weapon under the owner shown in Neon's title. The scan is deduped by Discord owner ID and weapon ID, so paging backward and forward does not create duplicates.
+
+A successful scan adds a visible `🧾` reaction to the Neon page. Battle helpers can scan another member's filtered Neon pages; the resulting queue belongs to the member shown in Neon's title, so that member can later dex their own weapons. The `HW` guide prominently reminds members to click through every Neon weapon page because only displayed pages can be scanned.
+
+Setup guide:
+
+```text
+H weapons / HW
+```
+
+Dex queue commands:
+
+```text
+HWD
+H dex
+H weapon dex
+H weapondex
+HW dex
+HWD dagger
+H dex dagger
+HWD dagger mtap sg
+H weapon stats
+H weapon clear
+```
+
+`HWD` / `H dex` previews the queue with one **Start dexing session** button. Each active step shows the exact command as a large Discord heading beneath a small instruction telling the member to copy and send it in the channel. **Skip weapon** and **Stop** remain available while the session is active. When the member sends `ww <weapon_id>` and Neon replies with a blueprint such as `sword 31,7 mtap 77`, the helper marks that weapon saved and learns any available weapon/passive context.
+
+The scanner does not assume one stable emoji ID per weapon or passive. It tags weapon/passive context from Neon filter headers, command context, learned blueprint replies, and known aliases. Unknown rows still remain in the unfiltered dex queue.
+
+After paging through Neon, the `HW` guide also asks members to run their server's OwO inventory command (for example `winv`) and then Neon's `/weapon inv check`. Neon can then compare the live inventory with its tracked list and show any difference before a guided dex session begins.
+
+### Developer information and operational statistics
+
+Public commands:
+
+```text
+H about
+/about
+```
+
+The public profile identifies Hassaan as the developer, shows the current version, summarizes the bot, and links to the source repository.
+
+Optional Top.gg support:
+
+```text
+H vote
+HV
+H vote on
+H vote off
+/vote
+```
+
+Voting is optional and does not gate any feature. The panel shows the member's recorded vote history and opens the bot's Top.gg vote page. Vote reminders are global, explicit opt-in, and limited to one DM when the latest vote becomes available again. Ignoring that DM produces no repeated reminder; every reminder also includes a **Turn off vote reminders** button.
+
+Server-manager diagnostics:
+
+```text
+/channel-diagnostics
+```
+
+Run it inside a problem channel or thread to inspect the bot's effective text, history, embed, reaction, thread, message-management, and nickname permissions. Prefix replies now fall back to a normal channel message when Discord rejects a reply reference.
+
+Owner-only commands configured through `BOT_OWNER_ID`:
+
+```text
+/bot-stats
+/bot-servers
+/bot-leave-server server_id:<server ID>
+/bot-ban-server server_id:<server ID> reason:<optional private note>
+/bot-unban-server server_id:<server ID>
+/bot-banned-servers
+```
+
+They show current and historical server counts, approximate member reach, per-server usage, saved-template counts, ticket-board counts, uptime, latency, and local storage size. `/bot-leave-server` performs a one-time departure. `/bot-ban-server` persists the server ID and automatically rejects future invitations until `/bot-unban-server` is used; `/bot-banned-servers` shows the private denylist. Destructive actions display a private preview and require confirmation. The bot also sends the configured owner a private message when it joins, leaves, or rejects a denied server. Persistent operational metadata is stored in `bot_stats.db`.
+
+### Logging
+
+- Writes runtime activity to `logs/bot.log`.
+- Rotates at 5 MB with up to five backup files.
+- Does not log the bot token or `.env` contents.
+
+## Credits
+
+Special thanks to **Pencilvester** for:
+
+- Sharing the original exact-command parsing logic and weapon/passive rarity ranges that helped form the foundation of the boss command generator.
+- Suggesting the original saved team-template concept that inspired the team-management system.
+
+
+The project has since been substantially expanded with automatic boss reading, HP detection, rate-limit-friendly guild-boss tracking, exact weapon-ID preservation, numbered team slots, guided restoration, and boss-ticket tracking.
+
+## Requirements
+
+- Python 3.11 or newer
+- A Discord bot application
+- Message Content Intent enabled
+- Guild Members and Presence Intents are not required
+
+Install dependencies:
+
+```bat
+py -m pip install --upgrade -r requirements.txt
+```
+
+## Setup on Windows
+
+```bat
+cd /d D:\owo-boss-helper-discord-bot
+copy .env.example .env
+notepad .env
+py bot.py
+```
+
+Add your private token to `.env`:
+
+```env
+DISCORD_TOKEN=your_real_bot_token_here
+TOPGG_TOKEN=
+```
+
+Never upload `.env` or share the Discord or Top.gg token.
+
+## Discord installation
+
+Recommended scopes:
+
+- `bot`
+- `applications.commands`
+
+Required permissions:
+
+- View Channels
+- Send Messages
+- Embed Links
+- Read Message History
+- Add Reactions
+
+Optional permissions:
+
+- Send Messages in Threads — required when prefix commands are used inside threads.
+- Manage Messages — allows guided team setup to remove completed commands and lets nickname action reactions flip cleanly by removing the member's click reaction.
+- Manage Nicknames — allows a server manager to enable optional ticket markers through `HBS`. The bot role must be above members whose nicknames it edits.
+- Mention @everyone, @here, and All Roles — required for reliable fighter-role notifications when the configured fighter role is not itself mentionable.
+
+The bot does not require Administrator permission.
+
+Required privileged gateway intent in the Discord Developer Portal:
+
+- Message Content Intent
+
+Server Members and Presence are not requested. Decision roles authorize trusted helpers to use HIT/SKIP and sticky controls, but new-boss announcements do not ping those roles or individual members.
+
+### Application-owned UI emojis
+
+Keep these files in `assets/ui_emojis/`:
+
+```text
+ticket_available.png
+ticket_used.png
+boss_appeared.png
+boss_escaped.png
+boss_defeated.png
+```
+
+On startup the bot lists its application-owned emojis, reuses matching revision names, and creates any missing names from the checked-in sources. Static game artwork is cropped to its visible alpha bounds and scaled into a 128×128 Discord canvas. Application emojis do not require the destination server's **Use External Emojis** permission. A new internal asset revision can replace artwork without deleting the currently working set first.
+
+## Commands
+
+### Boss generator
+
+```text
+owo boss i
+w boss i
+```
+
+Open all three pages. The helper captures each visible page number and emits the final command in the correct order.
+
+### Guild-boss status
+
+```text
+H boss cd
+H boss cooldown
+H boss report
+/boss-cooldown
+```
+
+Possible states:
+
+- Guild boss active, with escape time
+- Five-minute defeat cooldown
+- Ready for a new boss
+
+Server setup:
+
+```text
+/boss-cooldown-channel
+/boss-decision-role
+/boss-fighter-role
+/boss-report-channel
+/setup-guide
+```
+
+`/boss-cooldown-channel` selects the channel for new-boss, defeat, escape, cooldown, and ready alerts. Add one or more decision roles with `/boss-decision-role`; they authorize HIT/SKIP and sticky controls but are not pinged by new-boss announcements. Add one or more fighter roles with `/boss-fighter-role`; they receive one persistent role alert when a helper chooses HIT. Make fighter roles mentionable, or grant the bot **Mention @everyone, @here, and All Roles** in the alert channel. `/boss-report-channel` selects the channel that receives the completed daily outcome report at Pacific midnight. Run `/boss-report-channel` without a channel to disable automatic reports while preserving counters and the latest completed report. `H boss report` reposts that latest completed report in the current channel. `/setup-guide` shows server managers the complete configuration checklist; `H setup` posts the same guide publicly.
+
+Channel troubleshooting for server managers:
+
+```text
+/channel-diagnostics
+```
+
+### Help
+
+```text
+H help
+```
+
+`H help` lists only commands currently supported by the bot, including the setup-guide shortcut, ticket-board setup for a text channel or thread, ticket-management panel, optional nickname markers, and the 100-template workflow. It is recognized at the start of the first non-empty line; any text after `H help` is ignored.
+
+## Team templates
+
+### Save a team
+
+To import a team, run `wtm` or `owo team`, open the correct team page, and reply directly to the OwO message:
+
+```text
+HT C <name>
+HTC <name>
+HTM C <name>
+H team create <name>
+```
+
+To start from nothing, run the same create command without replying. The helper asks for confirmation before creating an empty template and immediately provides position-edit buttons. **Cancel** leaves everything unchanged so you can reply to the correct OwO team message instead.
+
+Reply-based imports with the same name update that template without changing its stable slot. Empty creation refuses to overwrite an existing same-name team.
+
+### Update a team by slot or name
+
+Reply to a fresh OwO team page:
+
+```text
+HT U 3
+HTU 3
+HT U boss team
+H team update boss team
+```
+
+The helper shows the previous and updated animals and weapon IDs.
+
+### Open templates
+
+```text
+HT
+HTM
+H team
+```
+
+Open a specific slot or name directly:
+
+```text
+HT3
+HTM3
+H team 3
+HT ddc tank boss
+H team ddc
+```
+
+Name lookup supports exact or partial matches. If more than one saved team matches, the helper shows the matching teams so you can choose the right one.
+
+### Delete templates
+
+```text
+HT D 3
+HTD 3
+HT D <name>
+H team delete <number or name>
+```
+
+### Guided restoration
+
+Choose one of the buttons on a saved team:
+
+- **Smart replace** — scans the official current OwO team page and guides only the differences.
+- **Exact reset** — clears positions 1–3, then rebuilds the team.
+- **All commands** — posts the full saved-team command list for advanced manual use.
+
+Smart replace asks the member to send the configured team display command, such as:
+
+```text
+wtm
+```
+
+After the official OwO response arrives, the planner:
+
+1. Keeps animals already in the correct positions.
+2. Keeps exact weapon IDs that already match.
+3. Directly replaces unrelated occupants when the desired animal is absent.
+4. Opens an animal-position swap cycle with one safe delete, then rotates the animals into place.
+5. Emits only missing weapon changes, alternating `ww` and `wuse` when more than one is needed.
+6. Waits five seconds between required team commands that share OwO's cooldown.
+
+For example, if only two weapons differ, the guided session contains only:
+
+```text
+ww AZWWZV snake
+wuse DYLYU5 eagle
+```
+
+Saved weapons target the animal name instead of the position. The final prompt still asks the member to run the configured team display command and verify all three animals and weapon IDs before battling.
+
+Skip the current step:
+
+```text
+HS
+H skip
+H escape
+HT skip
+```
+
+Stop the setup:
+
+```text
+HT cancel
+```
+
+The prompt also provides owner-only **Skip step** and **Cancel** buttons.
+
+### Team validation
+
+- All three animal positions are required.
+- Animals with missing weapons are preserved and shown in a confirmation prompt.
+- Saving without a missing weapon omits only that position's invalid `ww` command.
+- Renamed animals use the OwO emoji alias, not the visible nickname.
+- Previously saved templates containing incorrect custom nicknames should be saved again from a fresh OwO team page.
+
+## Boss tickets
+
+### Configure the persistent board
+
+A server manager runs:
+
+```text
+/boss-ticket-channel
+```
+
+Choose either a text channel or a thread where the board should be created and maintained. For threads, the bot needs **View Channel**, **Send Messages in Threads**, **Embed Links**, and **Read Message History**. Locked threads must be unlocked; an accessible archived thread is reopened automatically when the board refreshes.
+
+### Visual ticket management
+
+A server manager can open the visual ticket-user panel with:
+
+```text
+H boss settings
+HBS
+/boss-ticket-manage
+```
+
+The panel supports:
+
+- **Remove from list** — deletes the current board entry, but the user can reappear after their next OwO ticket check.
+- **Block tracking** — removes the user and ignores their future ticket checks in that server.
+- **Unblock** — allows future ticket checks to be recorded again.
+- **Enable/Disable nickname markers** — makes the optional feature available or unavailable without blocking the panel on a server-wide loop.
+- **Sync nickname markers** — queues a background sync for members who explicitly opted in.
+- Paginated user selection for servers with more than 25 tracked or blocked users.
+
+Nickname markers are disabled for the server by default, and they are also off for every member by default. Enabling the server feature only exposes the opt-in controls; it does not rename the tracked member list. Each member must choose **Enable my marker** or click the `🏷️` action reaction under their own successful ticket command. Disabling the server feature returns immediately and restores managed names through a throttled background job.
+
+Enabling the feature requires the bot role to have **Manage Nicknames** and to be above the members it edits. Discord does not allow bots to edit the server owner's nickname, so the owner is skipped. Members at or above the bot's highest role are also skipped.
+
+The marker format uses Unicode so it works without custom server emojis:
+
+```text
+3/3 → Falcon · 🎟🎟🎟
+2/3 → Falcon · 🎟🎟▫
+1/3 → Falcon · 🎟▫▫
+0/3 → Falcon · ▫▫▫
+```
+
+The helper changes only the server nickname, preserves prefixes added by tools such as AFK bots, and removes only its own suffix when restoring a name. Discord nicknames are plain text, so the nickname suffix continues to use Unicode; the custom PNG emojis are used in bot messages and embeds.
+
+### Personal ticket controls
+
+Every member can privately control their own nickname marker and ticket-list participation with:
+
+```text
+/boss-ticket-nickname
+H boss nickname
+HBN
+```
+
+They can also click **My settings** under any ticket-board message. The private panel provides:
+
+- **Enable my marker / Disable my marker** — explicitly opts the member's nickname in or out.
+- **Remove me from list** — deletes the current board entry, but the next `w boss t` can add it again.
+- **Stop tracking me** — removes the current entry and ignores later ticket checks until the member resumes tracking.
+- **Resume tracking** — allows the next ticket check to add the member again.
+
+When the server feature is available, a successful ticket check receives one action reaction:
+
+- `🏷️` — click to enable your own nickname marker.
+- `🔕` — click to disable your own nickname marker.
+
+Only the author of that ticket command can use its reaction shortcut. The icon flips after the preference changes. Permission or role-hierarchy details remain available in **My settings** and the bot logs.
+
+The existing `/boss-ticket-remove` command remains available for direct removal by Discord user ID or mention.
+
+### Update a user's count
+
+A user runs any ticket command anywhere the helper can read messages:
+
+```text
+owo boss t
+owo boss ticket
+w boss t
+w boss ticket
+```
+
+The manual OwO response is authoritative and replaces the saved count. During an active guild boss, the helper also reads the public **Top 10 Damage Dealt** section. Each new public `owobot.com/battle-log?uuid=...` link is one confirmed ticket use, so two scroll links for the same member subtract two tickets and three links subtract three.
+
+Automatic subtraction applies only when that Discord user is already on this server's ticket list, and it is deduplicated by battle-log UUID. Members outside the visible Top 10 must still run `w boss t` or `owo boss t` manually. The first snapshot of an already-running boss is stored as a baseline so restarting or upgrading the helper cannot retroactively subtract old hits.
+
+### Look up one member
+
+```text
+HBT <name or part of name>
+HBT @mention
+HBT <Discord user ID>
+```
+
+A unique match shows the member's current `0/3`–`3/3` count, account username, numeric ID, last confirmed activity, and whether the latest value came from a manual check or a public Top 10 battle log. Multiple names can be checked in one message, and ambiguous matches are listed without guessing.
+
+### Show and refresh the complete list
+
+Public text commands:
+
+```text
+H boss list
+H boss t
+HBL
+```
+
+The helper intentionally keeps only these focused aliases. Older experimental aliases such as `H ticket list`, `T list`, and `HTL` are not supported.
+
+Private slash command:
+
+```text
+/boss-ticket-list
+```
+
+These commands display the current list wherever they are used. The configured persistent board is replaced automatically whenever a member updates their ticket count.
+
+### Text and Ping views
+
+Every ticket list includes a display-mode button:
+
+- **Text view** — shows the saved display name, exact Discord account username, and numeric user ID.
+- **Ping view** — shows a clickable `<@user>` mention, exact account username, and numeric user ID.
+
+Opening a page refreshes the names of the visible tracked users using their known Discord IDs. Mention rendering is configured not to notify members.
+
+### Ticket replenishment
+
+Ticket cycles follow midnight in:
+
+```text
+America/Los_Angeles
+```
+
+At the daily reset, every still-active tracked member is replenished to `3/3`. A later manual ticket check or confirmed Top 10 hit replaces that reset value. Resetting the visible count does not count as member activity.
+
+An entry expires after 48 hours without either a successful manual ticket check or a confirmed Top 10 battle-log event. Removal clears only the current board row and managed nickname; personal tracking, block, and nickname preferences are preserved. Running `w boss t` later adds an eligible member back normally.
+
+When v0.10.4 first migrates an existing database, all current rows receive rollout grace through the **second upcoming Pacific reset**: they remain after the next reset and are removed at the following reset only when no new activity was recorded. Discord timestamps display the corresponding local time for every viewer.
+
+### Remove an old member
+
+A server manager can remove a stale entry, including somebody who already left the server:
+
+```text
+/boss-ticket-remove
+```
+
+Enter the Discord user ID shown on the ticket board, or paste a user mention. The persistent board is replaced immediately after removal.
+
+## Storage
+
+Runtime state remains local:
+
+```text
+.env
+boss_cooldown_config.json
+team_templates.db
+team_templates.db-shm
+team_templates.db-wal
+animal_dex.db
+animal_dex.db-shm
+animal_dex.db-wal
+team_guides.db
+team_guides.db-shm
+team_guides.db-wal
+boss_tickets.db
+boss_tickets.db-shm
+boss_tickets.db-wal
+bot_stats.db
+bot_stats.db-shm
+bot_stats.db-wal
+neon_weapons.db
+neon_weapons.db-shm
+neon_weapons.db-wal
+emoji_overrides.db
+emoji_overrides.db-shm
+emoji_overrides.db-wal
+boss_notifications.db
+boss_notifications.db-shm
+boss_notifications.db-wal
+xp_reminders.db
+xp_reminders.db-shm
+xp_reminders.db-wal
+logs/
+```
+
+These files are ignored by Git.
+
+When moving the bot to another computer or host, copy `.env`, `boss_cooldown_config.json`, and every database listed above. This preserves saved teams, learned public animal facts, trusted guide access and content, ticket data, Neon queues, emoji overrides, notification and XP-reminder preferences, developer statistics, board configuration, boss watcher state, daily boss counters, and report-channel configuration.
+
+## Project structure
+
+The v0.13 catalog and guide implementation lives in `cogs/animal_dex.py`, `cogs/game_catalog.py`, and `cogs/team_guides.py`. Checked-in reference data is under `data/`; application-emoji sources are under `assets/game_emojis/`; and the repeatable maintainer importer is `scripts/sync_wiki_game_data.py`.
+
+```text
+owo-boss-helper-discord-bot/
+├── assets/
+│   ├── hp_digits/
+│   └── ui_emojis/                 # source PNGs auto-synced as application emojis
+├── cogs/
+│   ├── __init__.py
+│   ├── ui_emojis.py
+│   ├── boss_generator.py
+│   ├── team_templates.py
+│   ├── ticket_tracker.py
+│   ├── bot_info.py
+│   ├── message_utils.py
+│   ├── neon_weapons.py
+│   └── xp_tools.py
+├── deploy/
+│   ├── backup.sh
+│   └── owo-boss-helper.service
+├── logs/                         # created automatically
+├── .env.example
+├── .gitignore
+├── bot.py
+├── CHANGELOG.md
+├── DEPLOYMENT_DIGITALOCEAN.md
+├── LICENSE
+├── PRIVACY.md
+├── README.md
+├── RELEASE_NOTES_v0.8.0-beta.md
+├── TERMS.md
+└── requirements.txt
+```
+
+Generated locally and ignored by Git:
+
+```text
+boss_cooldown_config.json
+team_templates.db
+animal_dex.db
+team_guides.db
+boss_tickets.db
+bot_stats.db
+neon_weapons.db
+emoji_overrides.db
+boss_notifications.db
+xp_reminders.db
+```
+
+## Updating
+
+Stop the running bot, replace the updated source files, then run:
+
+```bat
+py -m pip install --upgrade -r requirements.txt
+rmdir /s /q cogs\__pycache__ 2>nul
+py bot.py
+```
+
+Do not delete `.env`, `boss_cooldown_config.json`, any runtime `.db`/`.db-wal`/`.db-shm` file, or `logs/` during an update.
+
+## Production hosting
+
+For a 24/7 Linux VPS deployment with automatic restarts and protected local storage, follow [DEPLOYMENT_DIGITALOCEAN.md](../DEPLOYMENT_DIGITALOCEAN.md). Deployment helpers are included under `deploy/`.
+
+## Privacy and terms
+
+- [Privacy Policy](../PRIVACY.md)
+- [Terms of Use](../TERMS.md)
+
+## License
+
+MIT License. See [LICENSE](../LICENSE).
