@@ -358,6 +358,12 @@ def _walk_text(value: Any, chunks: list[str], seen: set[int]) -> None:
     seen.add(object_id)
 
     if isinstance(value, dict):
+        # Discord's gateway edits need not serialize embed fields in the same
+        # key order as REST. A field header must always lead its own body.
+        if isinstance(value.get("name"), str) and isinstance(value.get("value"), str):
+            _walk_text(value["name"], chunks, seen)
+            _walk_text(value["value"], chunks, seen)
+            return
         for key, child in value.items():
             if key in {"content", "title", "description", "label", "value", "name", "text"}:
                 if isinstance(child, str) and child.strip():

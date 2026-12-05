@@ -9,12 +9,13 @@ import time
 
 import discord
 
-from cogs.boss_generator import BossLeaderboardView, BossGenerator, PREFIX_BOSS_LEADERBOARD_TRIGGERS
+from cogs.boss_generator import BossLeaderboardControl, BossLeaderboardView, BossGenerator, PREFIX_BOSS_LEADERBOARD_TRIGGERS
 from cogs.helper_prefix import matches_helper_command
 from cogs.grinding_report import (
     GrindingReports, GrindingStore, HUNT_XP_LINE, PACIFIC, battle_pet_aliases, battle_pet_xp, boss_rewards, pet_xp, render_report,
 )
 from cogs.ticket_tracker import TicketStore, TicketTracker
+from cogs.team_templates import extract_all_text
 from cogs.xp_tools import ForecastSettings, XPTools, owns_owo_team_card, owo_team_page, parse_battle_result, parse_team_xp_snapshot
 
 
@@ -80,6 +81,17 @@ class GrindingReportsTests(unittest.TestCase):
         self.assertFalse(owns_owo_team_card(raw, 42))
         raw["components"][0]["components"][0]["disabled"] = False
         self.assertIsNone(owo_team_page(raw))
+
+    def test_edited_team_card_keeps_each_pet_with_its_own_xp_field(self):
+        raw = team_card(1, FISH)
+        raw["embeds"][0]["fields"] = [
+            {"value": f"Lvl {level} [{level * 100:,}/10,000]", "name": f"[{index}] {emoji} pet"}
+            for index, (level, emoji) in enumerate(((54, FISH), (43, SPIDER), (57, LAVINIAMM)), 1)
+        ]
+        snap = parse_team_xp_snapshot(extract_all_text(raw))
+        self.assertEqual([(pet.position, pet.level, pet.current_xp) for pet in snap.pets],
+                         [(1, 54, 5400), (2, 43, 4300), (3, 57, 5700)])
+        self.assertEqual([p[:2] for p in snap.roster_xp], [("gfish", 54), ("gspider", 43), ("laviniamm", 57)])
 
     def test_numbered_rosters_follow_the_battling_team_and_skip_unverified_reserves(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -161,6 +173,49 @@ class GrindingReportsTests(unittest.TestCase):
 
 
 class BossMenuTests(unittest.IsolatedAsyncioTestCase):
+    async def test_public_hit_is_recovered_without_enabling_ticket_tracking_or_private_mail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = TicketStore(Path(directory) / "boss.db")
+            await store.initialize()
+            now = int(time.time())
+            public = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+            mail = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+            with store._connect() as db:
+                db.execute("INSERT INTO ticket_tracking_preferences VALUES (1, 42, 0, ?)", (now,))
+                db.execute("INSERT INTO ticket_battle_events VALUES (1, 2, 42, ?, ?, 0)", (public, now - 2000))
+                db.execute("INSERT INTO boss_hit_records VALUES (?, 1, 42, NULL, 0, ?)", (public, now - 1900))
+                db.execute("INSERT INTO boss_mail_hit_links VALUES (?, 1, 42, ?)", (mail, now - 100))
+            fetch = AsyncMock(return_value=SimpleNamespace(timestamp_ms=(now - 2001) * 1000,
+                                                          initial_hp=(900, 900, 900), final_hp=(0, 0, 100)))
+            tracker = TicketTracker(SimpleNamespace(get_cog=lambda _: SimpleNamespace(fetch_battle_log_hp=fetch)))
+            tracker.store = store
+            tracker.tracking_opt_outs = {1: {42}}
+            await tracker.import_boss_hits()
+            fetch.assert_awaited_once_with(public)
+            values = {row["battle_uuid"]: row["damage"] for row in store.run_hit_query(
+                "SELECT battle_uuid, damage FROM boss_hit_records"
+            )}
+            self.assertEqual(values, {public: 2600, mail: 0})
+            self.assertEqual(store.run_hit_query("SELECT enabled FROM ticket_tracking_preferences")[0][0], 0)
+            self.assertEqual(store.run_hit_query("SELECT applied FROM ticket_battle_events")[0][0], 0)
+
+    async def test_leaderboard_control_can_recover_without_original_view(self):
+        response = SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock())
+
+        async def render(guild_id, board, today, *, page):
+            response.defer.assert_awaited_once()
+            self.assertEqual((guild_id, board, today, page), (1, "server", True, 2))
+            return discord.Embed(title="Recovered"), 2, 3
+
+        cog = SimpleNamespace(build_boss_leaderboard=AsyncMock(side_effect=render))
+        interaction = SimpleNamespace(user=SimpleNamespace(id=42), guild_id=1, response=response,
+                                      client=SimpleNamespace(get_cog=lambda _: cog), edit_original_response=AsyncMock())
+        button = discord.ui.Button(custom_id="bossboard:v1:42:1:server:1:next")
+        match = BossLeaderboardControl.__discord_ui_compiled_template__.fullmatch(button.custom_id)
+        control = await BossLeaderboardControl.from_custom_id(interaction, button, match)
+        await control.callback(interaction)
+        self.assertEqual(interaction.edit_original_response.await_args.kwargs["view"].page_number.label, "3/3")
+
     async def test_grinding_tip_goes_in_the_regular_dm_only_once(self):
         with tempfile.TemporaryDirectory() as directory:
             user = SimpleNamespace(send=AsyncMock())
@@ -279,7 +334,7 @@ class BossMenuTests(unittest.IsolatedAsyncioTestCase):
             global_board = BossLeaderboardView(cog, 1, 2, True, board)
             global_embed = await global_board.render()
             self.assertIn("Rank 20", global_embed.description)
-            self.assertEqual(global_board.children, [global_board.picker])
+            self.assertEqual([item.item for item in global_board.children], [global_board.picker])
 
     async def test_twenty_local_rows_fit_with_a_working_scroll_on_each(self):
         url = "https://owobot.com/battle-log?uuid=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"

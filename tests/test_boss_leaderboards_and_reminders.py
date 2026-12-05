@@ -91,7 +91,7 @@ class BossDamageImportTests(unittest.IsolatedAsyncioTestCase):
         api = NS(fetch_battle_log_hp=AsyncMock(return_value=log))
         tracker = TicketTracker(NS(get_cog=Mock(return_value=api)))
         tracker.store = NS(run_hit_query=Mock(side_effect=[
-            [{"battle_uuid": uuid, "guild_id": 1, "user_id": 2, "detected_at": hit_at + 60}], [],
+            [{"battle_uuid": uuid, "guild_id": 1, "user_id": 2, "detected_at": hit_at + 60, "public_hit": 1}], [],
         ]))
         await tracker.import_boss_hits()
         self.assertEqual(tracker.store.run_hit_query.call_args.args[1][:5],

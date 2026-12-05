@@ -1,3 +1,9 @@
+## v0.16.29-beta - Boss leaderboard and team XP fixes
+
+- Public boss-card hits count even when ticket tracking is off. Ticket counts and nickname preferences are unchanged.
+- Leaderboard controls keep working after a bot restart or a long pause.
+- Team XP tools keep each pet paired with its own XP and level when OwO edits the card.
+
 ## v0.16.28-beta - Automatic team capture for grinding reports
 
 - Grinding reports scan and save numbered OwO team pages after the helper’s 💾 reaction. The helper panel follows the original card, and the next daily DM includes a one-time setup tip.

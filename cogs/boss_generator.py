@@ -1609,12 +1609,54 @@ def boss_board_name(guild: discord.Guild) -> str:
     return discord.utils.escape_markdown(guild.name.replace("\n", " ")[:60])
 
 
+class BossLeaderboardControl(
+    discord.ui.DynamicItem,
+    template=r"bossboard:v1:(?P<owner>\d{1,22}):(?P<today>[01]):"
+             r"(?P<board>daily|lifetime|server|hit_day|hit_all):(?P<page>\d{1,8}):"
+             r"(?P<action>select|prev|next|label)",
+):
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(item)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        match = self.template.fullmatch(self.custom_id)
+        assert match is not None
+        if interaction.user.id != int(match["owner"]):
+            await interaction.response.send_message("Run `h top` to open your own menu.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        cog = interaction.client.get_cog("BossGenerator")
+        if cog is None or interaction.guild_id is None:
+            await interaction.followup.send("The leaderboard is restarting. Try `h top` again shortly.", ephemeral=True)
+            return
+        action, board, page = match["action"], match["board"], int(match["page"])
+        if action == "select":
+            values = (interaction.data or {}).get("values") or ()
+            board, page = values[0] if values else board, 0
+            if board not in dict(BOSS_BOARD_OPTIONS):
+                return
+        elif action != "label":
+            page = max(0, page + (1 if action == "next" else -1))
+        else:
+            return
+        try:
+            view = BossLeaderboardView(cog, interaction.guild_id, int(match["owner"]), match["today"] == "1", board)
+            await interaction.edit_original_response(
+                embed=await view.render(page), view=view, allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except Exception:
+            logger.exception("Could not render boss leaderboard %s for guild %s", board, interaction.guild_id)
+            await interaction.followup.send("I couldn't load that leaderboard. Please try again.", ephemeral=True)
+
+
 class BossLeaderboardView(discord.ui.View):
     def __init__(self, cog: "BossGenerator", guild_id: int, owner_id: int, today: bool, board: str = "daily"):
-        super().__init__(timeout=300)
+        super().__init__(timeout=None)
         self.cog, self.guild_id, self.owner_id = cog, guild_id, owner_id
         self.today, self.board = today, board
-        picker = discord.ui.Select(
+        self.picker = discord.ui.Select(
+            custom_id=self.control_id("select", 0),
             placeholder="Choose a leaderboard",
             options=[
                 discord.SelectOption(label=("Global · Daily defeats" if key == "daily" else label),
@@ -1622,23 +1664,23 @@ class BossLeaderboardView(discord.ui.View):
                 for key, label in BOSS_BOARD_OPTIONS
             ],
         )
-        picker.callback = self.choose
-        self.picker = picker
-        self.add_item(picker)
-        self.page = 0
+        self.add_item(BossLeaderboardControl(self.picker, row=0))
+        self.previous = discord.ui.Button(label="Previous", emoji="◀️", custom_id=self.control_id("prev", 0))
+        self.next = discord.ui.Button(label="Next", emoji="▶️", custom_id=self.control_id("next", 0))
+        self.page_number = discord.ui.Button(label="1/1", disabled=True, custom_id=self.control_id("label", 0))
+        if board not in SINGLE_PAGE_HIT_BOARDS:
+            self.add_item(BossLeaderboardControl(self.previous, row=1))
+            self.add_item(BossLeaderboardControl(self.page_number, row=1))
+            self.add_item(BossLeaderboardControl(self.next, row=1))
         self.set_page_controls(0, 1)
-        if board in SINGLE_PAGE_HIT_BOARDS:
-            for control in (self.previous, self.page_number, self.next):
-                self.remove_item(control)
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.owner_id:
-            return True
-        await interaction.response.send_message("Use `/boss-leaderboard` to open your own menu.", ephemeral=True)
-        return False
+    def control_id(self, action: str, page: int) -> str:
+        return f"bossboard:v1:{self.owner_id}:{int(self.today)}:{self.board}:{page}:{action}"
 
     def set_page_controls(self, page: int, pages: int) -> None:
         self.page = page
+        self.previous.custom_id = self.control_id("prev", page)
+        self.next.custom_id = self.control_id("next", page)
         self.previous.disabled = page == 0
         self.next.disabled = page + 1 >= pages
         self.page_number.label = f"{page + 1}/{pages}"
@@ -1649,30 +1691,6 @@ class BossLeaderboardView(discord.ui.View):
         )
         self.set_page_controls(page, pages)
         return embed
-
-    async def change(self, interaction: discord.Interaction, board: str, page: int) -> None:
-        await interaction.response.defer()
-        view = BossLeaderboardView(self.cog, self.guild_id, self.owner_id, self.today, board)
-        await interaction.edit_original_response(
-            embed=await view.render(page), view=view,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        self.stop()
-
-    async def choose(self, interaction: discord.Interaction) -> None:
-        await self.change(interaction, self.picker.values[0], 0)
-
-    @discord.ui.button(label="Previous", emoji="◀️", style=discord.ButtonStyle.secondary, row=1)
-    async def previous(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
-        await self.change(interaction, self.board, self.page - 1)
-
-    @discord.ui.button(label="1/1", disabled=True, style=discord.ButtonStyle.secondary, row=1)
-    async def page_number(self, _interaction: discord.Interaction, _button: discord.ui.Button) -> None:
-        pass
-
-    @discord.ui.button(label="Next", emoji="▶️", style=discord.ButtonStyle.secondary, row=1)
-    async def next(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
-        await self.change(interaction, self.board, self.page + 1)
 
 
 class BossGenerator(commands.Cog):
@@ -5135,3 +5153,4 @@ class BossGenerator(commands.Cog):
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(BossGenerator(bot))
+    bot.add_dynamic_items(BossLeaderboardControl)

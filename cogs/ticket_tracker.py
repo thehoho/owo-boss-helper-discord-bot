@@ -2913,18 +2913,24 @@ class TicketTracker(commands.Cog):
         rows = await asyncio.to_thread(
             self.store.run_hit_query,
             """WITH candidates AS (
-                   SELECT battle_uuid, guild_id, user_id, detected_at
+                   SELECT battle_uuid, guild_id, user_id, detected_at, 1 AS public_hit
                    FROM ticket_battle_events WHERE detected_at >= ?
                    UNION ALL
-                   SELECT m.battle_uuid, m.guild_id, m.user_id, m.detected_at
+                   SELECT m.battle_uuid, m.guild_id, m.user_id, m.detected_at, 0
                    FROM boss_mail_hit_links m WHERE m.detected_at >= ?
                      AND NOT EXISTS (SELECT 1 FROM ticket_battle_events e
                          WHERE e.guild_id = m.guild_id AND e.battle_uuid = m.battle_uuid)
                )
-               SELECT e.battle_uuid, e.guild_id, e.user_id, e.detected_at
+               SELECT e.battle_uuid, e.guild_id, e.user_id, e.detected_at, e.public_hit
                FROM candidates e
                LEFT JOIN boss_hit_records r ON r.battle_uuid = e.battle_uuid
-               WHERE r.battle_uuid IS NULL OR (r.damage IS NULL AND r.attempted_at < ?)
+               LEFT JOIN ticket_tracking_preferences p
+                   ON p.guild_id=e.guild_id AND p.user_id=e.user_id
+               WHERE r.battle_uuid IS NULL OR (r.attempted_at < ? AND (
+                   r.damage IS NULL OR (e.public_hit=1 AND p.enabled=0 AND r.damage=0 AND r.cycle IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM ticket_blocked_users b
+                           WHERE b.guild_id=e.guild_id AND b.user_id=e.user_id))
+               ))
                ORDER BY e.detected_at DESC LIMIT 6""",
             (now - 86_400, now - 172_800, now - 1800),
         )
@@ -2932,9 +2938,9 @@ class TicketTracker(commands.Cog):
             uuid = row["battle_uuid"]
             if not BATTLE_LOG_UUID_RE.fullmatch(f"owobot.com/battle-log?uuid={uuid}"):
                 continue
-            excluded = (
-                row["user_id"] in self.tracking_opt_outs.get(row["guild_id"], ())
-                or row["user_id"] in self.blocked_users.get(row["guild_id"], ())
+            public_hit = bool(row["public_hit"])
+            excluded = row["user_id"] in self.blocked_users.get(row["guild_id"], ()) or (
+                not public_hit and row["user_id"] in self.tracking_opt_outs.get(row["guild_id"], ())
             )
             log = None if excluded else await generator.fetch_battle_log_hp(uuid)
             cycle, damage = None, 0 if excluded else None
@@ -2952,10 +2958,11 @@ class TicketTracker(commands.Cog):
                    VALUES (?, ?, ?, ?, ?, ?)
                    ON CONFLICT(battle_uuid) DO UPDATE SET cycle=excluded.cycle,
                      damage=excluded.damage, attempted_at=excluded.attempted_at
-                   WHERE boss_hit_records.damage IS NULL
+                   WHERE (boss_hit_records.damage IS NULL OR
+                          (? AND boss_hit_records.damage=0 AND boss_hit_records.cycle IS NULL))
                      AND boss_hit_records.guild_id=excluded.guild_id
                      AND boss_hit_records.user_id=excluded.user_id""",
-                (uuid, row["guild_id"], row["user_id"], cycle, damage, now),
+                (uuid, row["guild_id"], row["user_id"], cycle, damage, now, public_hit and not excluded),
             )
 
     @staticmethod
@@ -3608,7 +3615,8 @@ class TicketTracker(commands.Cog):
             "**Remove me from list** deletes only your current board entry. Your next "
             "ticket check can add you again. **Stop tracking me** removes your entry, "
             "clears the nickname marker, and ignores future ticket checks until you "
-            "choose **Resume tracking**."
+            "choose **Resume tracking**. Hits shown on public OwO boss cards can still appear "
+            "on damage leaderboards."
         )
         if owner_note:
             description += (
