@@ -36,6 +36,7 @@ from .team_templates import (
     TeamMember,
     extract_all_text,
     extract_message_text,
+    fetch_raw_message,
     owo_weapon_command,
     parse_team_message_detailed,
 )
@@ -98,6 +99,8 @@ class TeamXPSnapshot:
     pets: tuple[PetXPState, ...]
     streak: int
     pet_aliases: tuple[str, ...] = ()
+    roster_xp: tuple[tuple[str, int | None, int | None, int | None], ...] = ()
+    selected_in_owo: bool = False
 
 
 @dataclass(frozen=True)
@@ -544,6 +547,7 @@ def parse_team_xp_snapshot(text: str) -> TeamXPSnapshot | None:
     member_by_position = {member.position: member for member in parsed.members}
     pets: list[PetXPState] = []
     pet_aliases: dict[int, str] = {}
+    observed_xp: dict[int, tuple[int, int | None, int | None]] = {}
     unreadable_alias = False
     for index, match in enumerate(matches):
         position = int(match.group(1))
@@ -565,6 +569,7 @@ def parse_team_xp_snapshot(text: str) -> TeamXPSnapshot | None:
         level = int(level_match.group(1))
         current_xp = parse_number(xp_match.group(1)) if xp_match else 0
         next_xp = parse_number(xp_match.group(2)) if xp_match else xp_for_next_level(level)
+        observed_xp[position] = (level, current_xp, next_xp) if xp_match else (level, None, None)
         heading = re.sub(
             r"<a?:[^:>]+:\d+>", "", str(match.group(2) or "")
         )
@@ -581,13 +586,66 @@ def parse_team_xp_snapshot(text: str) -> TeamXPSnapshot | None:
             )
         )
     streak_match = re.search(r"Current\s+Streak\s*:\s*([\d,]+)", cleaned, re.IGNORECASE)
+    roster = tuple(
+        (alias, *observed_xp.get(position, (None, None, None)))
+        for position, alias in sorted(pet_aliases.items())
+    )
     return TeamXPSnapshot(
         source_title=parsed.source_title,
         members=parsed.members,
         pets=tuple(sorted(pets, key=lambda pet: pet.position)),
         streak=parse_number(streak_match.group(1)) if streak_match else 0,
         pet_aliases=tuple(pet_aliases.values()) if not unreadable_alias else (),
+        roster_xp=roster if not unreadable_alias else (),
+        selected_in_owo=bool(re.search(r"(?im)^Current\s+Streak:[^\n]*⭐\s*$", cleaned)),
     )
+
+
+def owo_team_page(raw: dict[str, Any]) -> tuple[int, int] | None:
+    # The page counter is a disabled button, not a number in the title or pet XP.
+    pending = list(raw.get("components") or ())
+    pages: set[tuple[int, int]] = set()
+    while pending:
+        item = pending.pop()
+        if not isinstance(item, dict):
+            continue
+        pending.extend(item.get("components") or ())
+        if item.get("type") != 2 or not item.get("disabled"):
+            continue
+        match = re.fullmatch(r"([1-3])\s*/\s*([1-3])", (item.get("label") or "").strip())
+        if match and int(match[1]) <= int(match[2]):
+            pages.add((int(match[1]), int(match[2])))
+    return next(iter(pages)) if len(pages) == 1 else None
+
+
+def owns_owo_team_card(raw: dict[str, Any], user_id: int) -> bool:
+    expected = str(user_id)
+    ids = {
+        str(user["id"]) for user in (
+            (raw.get("interaction_metadata") or {}).get("user") or {},
+            (raw.get("referenced_message") or {}).get("author") or {},
+        ) if user.get("id")
+    }
+    for embed in raw.get("embeds") or ():
+        author = embed.get("author") or {}
+        icon = author.get("icon_url") or author.get("proxy_icon_url") or ""
+        match = re.match(
+            r"https://(?:cdn|media)\.discordapp\.(?:com|net)/(?:avatars/|guilds/\d+/users/)(\d+)(?:/|$)",
+            icon,
+        )
+        if match:
+            ids.add(match[1])
+    return ids == {expected}
+
+
+@dataclass
+class TeamPageWatch:
+    owner_id: int
+    expires: float
+    view: "TeamXPToolsView"
+    lock: asyncio.Lock
+    panel: discord.Message | None = None
+    last_page: tuple[int, int, TeamXPSnapshot] | None = None
 
 
 def serialize_members(members: tuple[TeamMember, ...]) -> str:
@@ -1605,40 +1663,6 @@ class TeamLevelForecastView(discord.ui.View):
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
 
-class GrindingRosterView(discord.ui.View):
-    def __init__(self, cog: "XPTools", owner_id: int, pets: tuple[str, ...]) -> None:
-        super().__init__(timeout=TEAM_TOOLS_SECONDS)
-        self.cog = cog
-        self.owner_id = owner_id
-        self.pets = pets
-
-    @discord.ui.select(
-        placeholder="Which team is this?",
-        options=[
-            discord.SelectOption(label="Active team", value="active"),
-            discord.SelectOption(label="Secondary team", value="secondary"),
-        ],
-    )
-    async def choose(self, interaction: discord.Interaction, select: discord.ui.Select) -> None:
-        if interaction.user.id != self.owner_id:
-            await interaction.response.send_message("Open your own team tools first.", ephemeral=True)
-            return
-        await interaction.response.defer()
-        role = select.values[0]
-        analytics = self.cog.bot.get_cog("GrindingReports")
-        saved = analytics is not None and await analytics.save_roster(self.owner_id, role, self.pets)
-        if saved:
-            pets = ", ".join(f"`{alias}`" for alias in self.pets)
-            await interaction.edit_original_response(
-                content=f"Saved your **{role} team** for grinding reports: {pets}.", view=None,
-            )
-        else:
-            await interaction.edit_original_response(
-                content="Turn on tracking with `/grinding-report` before saving a roster.", view=None,
-            )
-        self.stop()
-
-
 class TeamXPToolsView(discord.ui.View):
     def __init__(
         self,
@@ -1760,26 +1784,6 @@ class TeamXPToolsView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(label="Save XP roster", style=discord.ButtonStyle.secondary, row=1)
-    async def save_xp_roster(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
-        analytics = self.cog.bot.get_cog("GrindingReports")
-        if analytics is None or self.owner_id not in analytics.enabled:
-            await interaction.response.send_message(
-                "Turn on tracking with `/grinding-report` before saving a roster.", ephemeral=True,
-            )
-            return
-        if not self.snapshot.pet_aliases:
-            await interaction.response.send_message(
-                "I couldn't read every pet on this OwO team page.", ephemeral=True,
-            )
-            return
-        await interaction.response.send_message(
-            "Choose whether this is your active or secondary team. Save both and refresh them if your teams change.",
-            view=GrindingRosterView(self.cog, self.owner_id, self.snapshot.pet_aliases),
-            ephemeral=True,
-        )
-
-
 class XPTools(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
@@ -1787,6 +1791,7 @@ class XPTools(commands.Cog):
         self.pending_by_channel: dict[int, list[PendingBattle]] = {}
         self.result_locks = [asyncio.Lock() for _ in range(64)]
         self.pending_cleanup_at = 0.0
+        self.team_page_watches: dict[int, TeamPageWatch] = {}
 
     async def cog_load(self) -> None:
         await self.store.initialize()
@@ -2256,25 +2261,106 @@ class XPTools(commands.Cog):
             return False
         helper_prefix = await get_guild_helper_prefix(payload.guild_id)
         settings = await self.store.get_forecast_settings(payload.user_id)
-        await channel.send(
-            embed=self.build_team_tools_embed(snapshot, settings),
-            view=TeamXPToolsView(
-                self,
-                payload.user_id,
-                payload.guild_id,
-                snapshot,
-                helper_prefix,
-                settings,
-            ),
-            reference=discord.MessageReference(
-                message_id=payload.message_id,
-                channel_id=payload.channel_id,
-                guild_id=payload.guild_id,
-            ),
-            mention_author=False,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        view = TeamXPToolsView(self, payload.user_id, payload.guild_id, snapshot, helper_prefix, settings)
+        analytics = getattr(self.bot, "get_cog", lambda _: None)("GrindingReports")
+        tracking = analytics is not None and payload.user_id in analytics.enabled
+        page = owo_team_page(raw) if tracking else None
+        embed = self.build_team_tools_embed(snapshot, settings)
+        async def send_panel() -> discord.Message:
+            return await channel.send(
+                embed=embed,
+                view=view,
+                reference=discord.MessageReference(
+                    message_id=payload.message_id,
+                    channel_id=payload.channel_id,
+                    guild_id=payload.guild_id,
+                ),
+                mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+        if page is not None and owns_owo_team_card(raw, payload.user_id):
+            now = time.monotonic()
+            self.team_page_watches = {
+                source: watch for source, watch in self.team_page_watches.items()
+                if watch.expires > now and watch.owner_id != payload.user_id
+            }
+            if len(self.team_page_watches) >= 512:
+                del self.team_page_watches[next(iter(self.team_page_watches))]
+            watch = TeamPageWatch(payload.user_id, now + TEAM_TOOLS_SECONDS, view, asyncio.Lock())
+            self.team_page_watches[payload.message_id] = watch
+            # Attach the watch before Discord sends the panel, so a quick arrow
+            # press during setup is queued rather than missed.
+            async with watch.lock:
+                seen: set[int] = set()
+                if snapshot.roster_xp:
+                    seen = await analytics.capture_team_page(payload.user_id, *page, payload.message_id, snapshot.roster_xp)
+                self.add_team_capture_status(embed, page, seen, snapshot.selected_in_owo)
+                watch.last_page = (*page, snapshot)
+                try:
+                    watch.panel = await send_panel()
+                except discord.HTTPException:
+                    self.team_page_watches.pop(payload.message_id, None)
+                    raise
+        else:
+            if tracking:
+                embed.add_field(
+                    name="Grinding report",
+                    value="To scan teams, click 💾 on your own numbered OwO team card.",
+                    inline=False,
+                )
+            await send_panel()
         return True
+
+    @staticmethod
+    def add_team_capture_status(
+        embed: discord.Embed, page: tuple[int, int], seen: set[int], selected: bool,
+    ) -> None:
+        slot, count = page
+        embed.title = f"Team XP tools · Team {slot}/{count}"
+        status = f"Saved {len(seen)}/{count} teams."
+        if slot not in seen:
+            status = "This page wasn't saved."
+        if selected:
+            status = f"⭐ Active in OwO. {status}"
+        if len(seen) < count:
+            status += " Use the arrows on the OwO card to scan the other teams."
+        embed.add_field(name="Grinding report", value=status, inline=False)
+
+    @commands.Cog.listener()
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
+        watch = self.team_page_watches.get(payload.message_id)
+        if watch is None:
+            return
+        analytics = self.bot.get_cog("GrindingReports")
+        if watch.expires <= time.monotonic() or analytics is None or watch.owner_id not in analytics.enabled:
+            self.team_page_watches.pop(payload.message_id, None)
+            return
+        async with watch.lock:
+            if self.team_page_watches.get(payload.message_id) is not watch or watch.panel is None:
+                return
+            raw = payload.data
+            if "embeds" not in raw and "components" not in raw:
+                return
+            if "embeds" not in raw or "components" not in raw:
+                raw = await fetch_raw_message(self.bot, payload.channel_id, payload.message_id) or {}
+            if (raw.get("author") or {}).get("id", str(OWO_BOT_ID)) not in (str(OWO_BOT_ID), OWO_BOT_ID):
+                return
+            page = owo_team_page(raw)
+            snapshot = parse_team_xp_snapshot(extract_all_text(raw))
+            if page is None or snapshot is None or watch.last_page == (*page, snapshot):
+                return
+            seen: set[int] = set()
+            if snapshot.roster_xp:
+                seen = await analytics.capture_team_page(watch.owner_id, *page, payload.message_id, snapshot.roster_xp)
+            watch.last_page = (*page, snapshot)
+            watch.view.snapshot = snapshot
+            embed = self.build_team_tools_embed(snapshot, watch.view.settings)
+            self.add_team_capture_status(embed, page, seen, snapshot.selected_in_owo)
+            try:
+                await watch.panel.edit(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                self.team_page_watches.pop(payload.message_id, None)
 
     async def send_reminder_panel(self, message: discord.Message) -> None:
         if message.guild is None:

@@ -149,7 +149,7 @@ class FirstSnapshotHitTests(unittest.IsolatedAsyncioTestCase):
                          {(1, 42, 2), (2, 42, 2)})
 
     def test_public_version(self) -> None:
-        self.assertEqual(BOT_VERSION, "0.16.27-beta")
+        self.assertEqual(BOT_VERSION, "0.16.28-beta")
 
 
 if __name__ == "__main__":

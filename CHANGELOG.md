@@ -1,3 +1,7 @@
+## v0.16.28-beta - Automatic team capture for grinding reports
+
+- Grinding reports scan and save numbered OwO team pages after the helper’s 💾 reaction. The helper panel follows the original card, and the next daily DM includes a one-time setup tip.
+
 ## v0.16.27-beta - Per-pet battle XP and leaderboard updates
 
 - Grinding reports credit battle XP per active pet. Saving both XP rosters in Team XP Tools also counts secondary pets at half base XP.

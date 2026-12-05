@@ -28,6 +28,10 @@ EMOJI = r"<a?:[A-Za-z0-9_]+:\d{15,22}>"
 PET_EMOJI_NAME = re.compile(r"<a?:([A-Za-z0-9_]{1,32}):\d{15,22}>")
 BATTLE_PET_ROW = re.compile(r"(?im)^[ \t]*L(?:vl)?\.?\s*\d{1,3}[ \t]+([^\n]*)")
 BATTLE_BASE_XP = {"win": 200, "tie": 100, "loss": 50}
+TEAM_SCAN_NOTICE = (
+    "For a fuller XP report, run `owo team` in any server with the helper. "
+    "Click the helper’s 💾 reaction on your OwO card, then use the arrows on that card to show each team."
+)
 XP_LINE = re.compile(rf"((?:{EMOJI}[ \t]*)+)\+?[ \t]*[\x60*]*([\d,]+)[ \t]*xp", re.I)
 HUNT_XP_LINE = re.compile(rf"((?:{EMOJI}[ \t]*)+)\s*gained\s+[\x60*]*([\d,]+)[ \t]*xp", re.I)
 REWARD_LINE = re.compile(r"<a?:(weaponshard|crate|bcrate):\d{15,22}>[ \t]*[\x60*]*([\d,]+)", re.I)
@@ -100,6 +104,11 @@ class GrindingStore:
                     user_id INTEGER, role TEXT, pets TEXT,
                     PRIMARY KEY(user_id, role)
                 );
+                CREATE TABLE IF NOT EXISTS grinding_team_pages (
+                    user_id INTEGER, slot INTEGER, page_count INTEGER, message_id INTEGER,
+                    pets TEXT, PRIMARY KEY(user_id, slot)
+                );
+                CREATE TABLE IF NOT EXISTS grinding_team_notices (user_id INTEGER PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS grinding_events (
                     user_id INTEGER, day TEXT, source TEXT, event_id TEXT,
                     pet_xp TEXT, rewards TEXT, battle_xp INTEGER,
@@ -132,6 +141,39 @@ class GrindingStore:
             role: tuple(json.loads(pets))
             for role, pets in self.query("SELECT role, pets FROM grinding_rosters WHERE user_id=?", (user_id,))
         }
+
+    def save_team_page(
+        self, user_id: int, slot: int, count: int, message_id: int,
+        pets: tuple[tuple[str, int | None, int | None, int | None], ...],
+    ) -> set[int]:
+        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM grinding_profiles WHERE user_id=?", (user_id,)).fetchone():
+                return set()
+            rows = db.execute(
+                "SELECT slot, page_count, message_id FROM grinding_team_pages WHERE user_id=?", (user_id,),
+            ).fetchall()
+            if any(source > message_id for _, _, source in rows):
+                return set()
+            db.execute("DELETE FROM grinding_team_pages WHERE user_id=? AND page_count!=?", (user_id, count))
+            db.execute(
+                "INSERT OR REPLACE INTO grinding_team_pages VALUES (?, ?, ?, ?, ?)",
+                (user_id, slot, count, message_id, json.dumps(pets)),
+            )
+            return {slot} | {previous for previous, total, _ in rows if count == total}
+
+    def battle_rosters(self, user_id: int, active: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
+        pages = self.query(
+            "SELECT slot, page_count, pets FROM grinding_team_pages WHERE user_id=?", (user_id,),
+        )
+        if not pages:
+            return self.rosters(user_id)
+        by_slot = {slot: tuple(pet[0] for pet in json.loads(pets)) for slot, _, pets in pages}
+        matching = [slot for slot, pets in by_slot.items() if set(pets) == set(active)]
+        count = pages[0][1]
+        if len(matching) != 1 or len(by_slot) != count or count < 2:
+            return {}
+        return {"active": active, "secondary": by_slot[matching[0] % count + 1]}
 
     def record(self, user_id: int, day: str, source: str, event_id: str,
                pets: dict[str, int], rewards: dict[str, int], battle_xp: int) -> None:
@@ -201,7 +243,7 @@ class GrindingReports(commands.Cog):
         while True:
             user_id, message_id, xp, outcome, active = await self.battles.get()
             try:
-                rosters = await asyncio.to_thread(self.store.rosters, user_id) if active else {}
+                rosters = await asyncio.to_thread(self.store.battle_rosters, user_id, active) if active else {}
                 pets = battle_pet_xp(xp, outcome, active, rosters)
                 await self.record(
                     user_id, "battle", str(message_id), discord.utils.snowflake_time(message_id),
@@ -212,8 +254,11 @@ class GrindingReports(commands.Cog):
             finally:
                 self.battles.task_done()
 
-    async def save_roster(self, user_id: int, role: str, pets: tuple[str, ...]) -> bool:
-        return await asyncio.to_thread(self.store.save_roster, user_id, role, pets)
+    async def capture_team_page(
+        self, user_id: int, slot: int, count: int, message_id: int,
+        pets: tuple[tuple[str, int | None, int | None, int | None], ...],
+    ) -> set[int]:
+        return await asyncio.to_thread(self.store.save_team_page, user_id, slot, count, message_id, pets)
 
     def remember_hunt(self, message: discord.Message) -> None:
         now = time.monotonic()
@@ -308,8 +353,7 @@ class GrindingReports(commands.Cog):
             else:
                 self.enabled.discard(user_id)
             await interaction.followup.send(
-                "Daily grinding reports are on. To count secondary-team battle XP, open the XP tools "
-                "on each OwO team page and choose **Save XP roster**."
+                f"Daily grinding reports are on.\n{TEAM_SCAN_NOTICE}"
                 if enabled else "Tracking and daily DMs are off.", ephemeral=True,
             )
             return
@@ -329,13 +373,14 @@ class GrindingReports(commands.Cog):
         day = (today - timedelta(days=1)).isoformat()
         rows = await asyncio.to_thread(
             self.store.query,
-            """SELECT DISTINCT e.user_id FROM grinding_events e
+            """SELECT DISTINCT e.user_id, n.user_id IS NULL FROM grinding_events e
                JOIN grinding_profiles p USING(user_id)
                LEFT JOIN grinding_deliveries d ON d.user_id=e.user_id AND d.day=e.day
+               LEFT JOIN grinding_team_notices n ON n.user_id=e.user_id
                WHERE e.day=? AND d.user_id IS NULL LIMIT 50""",
             (day,),
         )
-        for (user_id,) in rows:
+        for user_id, needs_notice in rows:
             if user_id not in self.enabled:
                 continue
             report = await asyncio.to_thread(self.store.report, day, user_id)
@@ -344,7 +389,16 @@ class GrindingReports(commands.Cog):
                 continue
             try:
                 user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
-                await user.send(embed=render_report(day, report, self.bot), allowed_mentions=discord.AllowedMentions.none())
+                embed = render_report(day, report, self.bot)
+                if needs_notice:
+                    embed.add_field(name="Track both teams", value=TEAM_SCAN_NOTICE, inline=False)
+                if user_id not in self.enabled:
+                    continue
+                await user.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                if needs_notice:
+                    await asyncio.to_thread(
+                        self.store.query, "INSERT OR IGNORE INTO grinding_team_notices VALUES (?)", (user_id,),
+                    )
             except discord.HTTPException:
                 continue
             await asyncio.sleep(0.4)

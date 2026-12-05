@@ -1,6 +1,7 @@
 import asyncio
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -11,15 +12,32 @@ import discord
 from cogs.boss_generator import BossLeaderboardView, BossGenerator, PREFIX_BOSS_LEADERBOARD_TRIGGERS
 from cogs.helper_prefix import matches_helper_command
 from cogs.grinding_report import (
-    GrindingReports, GrindingStore, HUNT_XP_LINE, battle_pet_aliases, battle_pet_xp, boss_rewards, pet_xp, render_report,
+    GrindingReports, GrindingStore, HUNT_XP_LINE, PACIFIC, battle_pet_aliases, battle_pet_xp, boss_rewards, pet_xp, render_report,
 )
 from cogs.ticket_tracker import TicketStore, TicketTracker
-from cogs.xp_tools import parse_battle_result, parse_team_xp_snapshot
+from cogs.xp_tools import ForecastSettings, XPTools, owns_owo_team_card, owo_team_page, parse_battle_result, parse_team_xp_snapshot
 
 
 SPIDER = "<:gspider:100000000000001>"
 FISH = "<:gfish:100000000000002>"
 LAVINIAMM = "<a:laviniamm:100000000000003>"
+
+
+def team_card(page, pet, *, owner=42, count=2):
+    return {
+        "author": {"id": "408785106942164992"},
+        "embeds": [{
+            "author": {"name": "A custom OwO team", "icon_url": f"https://cdn.discordapp.com/avatars/{owner}/test.png"},
+            "description": "owo team add {animal} {pos}",
+            "fields": [
+                {"name": f"[1] {pet} Renamed pet", "value": "Lvl 57 [1,200/9,000]"},
+                {"name": "[2] None", "value": "No pet"},
+                {"name": "[3] None", "value": "No pet"},
+            ],
+            "footer": {"text": "Current Streak: 20 | Highest Streak: 25" + (" ⭐" if page == 1 else "")},
+        }],
+        "components": [{"type": 1, "components": [{"type": 2, "label": f"{page}/{count}", "disabled": True}]}],
+    }
 
 
 class GrindingReportsTests(unittest.TestCase):
@@ -52,6 +70,38 @@ class GrindingReportsTests(unittest.TestCase):
             "Lvl 57 [0/1]\n[2] None\n[3] None"
         )
         self.assertEqual(snapshot.pet_aliases, ("gfish",))
+
+    def test_page_number_and_owner_must_come_from_card_metadata(self):
+        raw = team_card(2, FISH)
+        self.assertEqual(owo_team_page(raw), (2, 2))
+        self.assertTrue(owns_owo_team_card(raw, 42))
+        self.assertFalse(owns_owo_team_card(raw, 99))
+        raw["interaction_metadata"] = {"user": {"id": "99"}}
+        self.assertFalse(owns_owo_team_card(raw, 42))
+        raw["components"][0]["components"][0]["disabled"] = False
+        self.assertIsNone(owo_team_page(raw))
+
+    def test_numbered_rosters_follow_the_battling_team_and_skip_unverified_reserves(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "grind.db"
+            store = GrindingStore(db)
+            store.initialize()
+            a, b, c = (((name, 57, 100, 1000),) for name in ("gfish", "gspider", "laviniamm"))
+            self.assertEqual(store.save_team_page(42, 1, 2, 100, a), set())
+            store.set_enabled(42, True)
+            self.assertEqual(store.save_team_page(42, 1, 2, 100, a), {1})
+            self.assertEqual(store.battle_rosters(42, ("gfish",)), {})
+            self.assertEqual(store.save_team_page(42, 2, 2, 100, b), {1, 2})
+            self.assertEqual(GrindingStore(db).battle_rosters(42, ("gspider",)), {
+                "active": ("gspider",), "secondary": ("gfish",),
+            })
+            self.assertEqual(store.battle_rosters(43, ("gspider",)), {})
+            self.assertEqual(store.save_team_page(42, 3, 3, 101, c), {3})
+            self.assertEqual(store.save_team_page(42, 1, 2, 100, a), set())
+            self.assertEqual(store.battle_rosters(42, ("laviniamm",)), {})
+            store.save_team_page(42, 1, 3, 101, a)
+            store.save_team_page(42, 2, 3, 101, b)
+            self.assertEqual(store.battle_rosters(42, ("gspider",))["secondary"], ("laviniamm",))
 
     def test_boss_rewards_give_each_pet_the_full_group_xp(self):
         text = (
@@ -111,6 +161,54 @@ class GrindingReportsTests(unittest.TestCase):
 
 
 class BossMenuTests(unittest.IsolatedAsyncioTestCase):
+    async def test_grinding_tip_goes_in_the_regular_dm_only_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            user = SimpleNamespace(send=AsyncMock())
+            cog = GrindingReports(SimpleNamespace(get_user=lambda _: user))
+            cog.store = GrindingStore(Path(directory) / "grind.db")
+            cog.store.initialize()
+            cog.store.set_enabled(42, True)
+            cog.enabled.add(42)
+            cog.store.record(42, "2026-12-04", "battle", "first", {"gfish": 200}, {}, 0)
+            cog.store.record(42, "2026-12-05", "battle", "second", {"gfish": 200}, {}, 0)
+            with patch("cogs.grinding_report.datetime") as clock, patch(
+                "cogs.grinding_report.asyncio.sleep", AsyncMock(),
+            ):
+                clock.now.return_value = datetime(2026, 12, 5, tzinfo=PACIFIC)
+                await cog.deliver_daily()
+                clock.now.return_value = datetime(2026, 12, 6, tzinfo=PACIFIC)
+                await cog.deliver_daily()
+            first, second = [call.kwargs["embed"] for call in user.send.await_args_list]
+            self.assertTrue(any("Click the helper’s 💾" in field.value for field in first.fields))
+            self.assertFalse(any("Click the helper’s 💾" in field.value for field in second.fields))
+
+    async def test_floppy_saves_first_page_and_raw_edit_updates_the_same_panel(self):
+        analytics = SimpleNamespace(enabled={42, 99}, capture_team_page=AsyncMock(side_effect=({1}, {1, 2})))
+        cog = XPTools(SimpleNamespace(get_cog=lambda name: analytics if name == "GrindingReports" else None))
+        cog.store = SimpleNamespace(get_forecast_settings=AsyncMock(return_value=ForecastSettings()))
+        panel = SimpleNamespace(edit=AsyncMock())
+        channel = SimpleNamespace(send=AsyncMock(return_value=panel))
+        reaction = SimpleNamespace(user_id=42, guild_id=1, channel_id=5, message_id=125)
+        with patch("cogs.xp_tools.get_guild_helper_prefix", AsyncMock(return_value="h")):
+            await cog.send_team_tools_from_reaction(reaction, team_card(1, FISH), channel)
+            await cog.send_team_tools_from_reaction(
+                SimpleNamespace(user_id=99, guild_id=1, channel_id=5, message_id=126), team_card(1, FISH), channel,
+            )
+        analytics.capture_team_page.assert_awaited_once_with(42, 1, 2, 125, (("gfish", 57, 1200, 9000),))
+        original = channel.send.await_args_list[0].kwargs
+        self.assertIn("Team 1/2", original["embed"].title)
+        self.assertIn("Active in OwO", original["embed"].fields[-1].value)
+        edit = SimpleNamespace(message_id=125, channel_id=5, data=team_card(2, SPIDER))
+        await cog.on_raw_message_edit(edit)
+        await cog.on_raw_message_edit(edit)
+        self.assertEqual(analytics.capture_team_page.await_count, 2)
+        analytics.capture_team_page.assert_awaited_with(42, 2, 2, 125, (("gspider", 57, 1200, 9000),))
+        panel.edit.assert_awaited_once()
+        self.assertIn("Team 2/2", panel.edit.await_args.kwargs["embed"].title)
+        self.assertNotIn("Active in OwO", panel.edit.await_args.kwargs["embed"].fields[-1].value)
+        self.assertEqual(original["view"].snapshot.pet_aliases, ("gspider",))
+        self.assertNotIn(126, cog.team_page_watches)
+
     async def test_battle_queue_persists_per_pet_xp_once_and_uses_saved_rosters(self):
         with tempfile.TemporaryDirectory() as directory:
             db = Path(directory) / "grind.db"

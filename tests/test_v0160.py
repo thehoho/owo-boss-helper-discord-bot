@@ -181,9 +181,8 @@ class XPParsingTests(unittest.TestCase):
         self.assertEqual(str(icon_buttons["xp_tools:save_knowledge"].emoji), "🧠")
         self.assertEqual(str(icon_buttons["xp_tools:reminders"].emoji), "🔔")
         self.assertEqual(str(icon_buttons["xp_tools:save_team_help"].emoji), "💾")
-        roster = next(item for item in view.children if item.label == "Save XP roster")
-        self.assertEqual(roster.row, 1)
-        self.assertTrue(all(item.row == 0 for item in view.children if item is not roster))
+        self.assertEqual(len(view.children), 5)
+        self.assertTrue(all(item.row == 0 for item in view.children))
 
         profile = SimpleNamespace(
             normal=(TeamMember(1, "snake", "ABC123"),),
