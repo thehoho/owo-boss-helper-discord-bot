@@ -2976,26 +2976,38 @@ class TicketTracker(commands.Cog):
         )
         return f"<@{rows[0]['user_id']}> · {self.recorded_hit_text(rows[0])}" if rows else None
 
-    async def damage_leaderboard(self, board: str, cycle: str, guild_id: int, *, limit: int = 20) -> list[str]:
+    async def damage_leaderboard_page(
+        self, board: str, cycle: str, guild_id: int, *, page: int = 0, limit: int = 20,
+    ) -> tuple[list[str], int, int]:
         limit = max(1, min(limit, 20))
         if board == "server":
-            rows = await asyncio.to_thread(
-                self.store.run_hit_query,
-                """WITH hits AS (
+            page = max(0, page)
+            sql = """WITH hits AS (
                        SELECT user_id, battle_uuid, damage, ROW_NUMBER() OVER (
                            PARTITION BY user_id ORDER BY damage DESC, battle_uuid
                        ) AS hit_rank
                        FROM boss_hit_records WHERE cycle=? AND guild_id=? AND damage IS NOT NULL
                    )
                    SELECT user_id, COUNT(*) AS tickets, SUM(damage) AS damage,
-                          GROUP_CONCAT(CASE WHEN hit_rank<=3 THEN battle_uuid END) AS logs
-                   FROM hits GROUP BY user_id HAVING SUM(damage)>0
-                   ORDER BY damage DESC, user_id LIMIT ?""",
-                (cycle, guild_id, limit),
+                          GROUP_CONCAT(CASE WHEN hit_rank<=3 THEN battle_uuid END) AS logs,
+                          COUNT(*) OVER () AS total_players
+                   FROM hits GROUP BY user_id
+                   ORDER BY damage DESC, user_id LIMIT ? OFFSET ?"""
+            rows = await asyncio.to_thread(
+                self.store.run_hit_query, sql, (cycle, guild_id, limit, page * limit),
             )
+            if not rows and page:
+                rows = await asyncio.to_thread(self.store.run_hit_query, sql, (cycle, guild_id, limit, 0))
+                last_page = (int(rows[0]["total_players"]) - 1) // limit if rows else 0
+                if last_page:
+                    rows = await asyncio.to_thread(
+                        self.store.run_hit_query, sql, (cycle, guild_id, limit, last_page * limit),
+                    )
+                page = last_page if rows else 0
+            pages = (int(rows[0]["total_players"]) + limit - 1) // limit if rows else 1
             guild = self.bot.get_guild(guild_id)
             lines = []
-            for rank, row in enumerate(rows, 1):
+            for rank, row in enumerate(rows, page * limit + 1):
                 user_id = row["user_id"]
                 member = (guild.get_member(user_id) if guild else None) or self.bot.get_user(user_id)
                 if member is not None:
@@ -3005,12 +3017,12 @@ class TicketTracker(commands.Cog):
                     player = f"<@{user_id}>"
                 logs = " ".join(self.hit_log_icon(uuid) for uuid in row["logs"].split(","))
                 lines.append(
-                    f"`{rank:>2}  {row['damage']:>10,}  {row['tickets']:>4}` {player} {logs}"
+                    f"`{rank:>3}` `{row['damage']:>10,}` `{row['tickets']:>3}` {player} {logs}"
                 )
-            return lines
+            return lines, page, pages
         active_ids = tuple(guild.id for guild in self.bot.guilds)
         if not active_ids:
-            return []
+            return [], 0, 1
         placeholders = ",".join("?" for _ in active_ids)
         day = cycle if board == "hit_day" else None
         rows = await asyncio.to_thread(
@@ -3025,11 +3037,11 @@ class TicketTracker(commands.Cog):
         for rank, row in enumerate(rows, 1):
             guild = self.bot.get_guild(row["guild_id"])
             if guild is not None:
-                name = discord.utils.escape_markdown(guild.name.replace("\n", " ")[:60])
+                name = discord.utils.escape_markdown(guild.name.replace("\n", " "))[:60].rstrip("\\")
                 lines.append(
-                    f"`{rank:>2}  {row['damage']:>10,}` {name} {self.hit_log_icon(row['battle_uuid'])}"
+                    f"`{rank:>3}` `{row['damage']:>10,}` {name} {self.hit_log_icon(row['battle_uuid'])}"
                 )
-        return lines
+        return lines, 0, 1
 
     async def capture_boss_mail(
         self, guild_id: int, text: str, owner_id: int

@@ -89,6 +89,7 @@ BOSS_TRIGGER_SUFFIXES = {"bossi"}
 # Lightweight public helper commands. Whitespace and capitalization are ignored.
 PREFIX_COOLDOWN_TRIGGERS = {"hbosscd", "hbosscooldown"}
 PREFIX_BOSS_REPORT_TRIGGERS = {"hbossreport"}
+PREFIX_BOSS_LEADERBOARD_TRIGGERS = {"htop", "hleaderboard", "hbossleaderboard"}
 PREFIX_SETUP_TRIGGERS = {"hsetup", "hsetupguide"}
 BOSS_DECISION_HIT_TRIGGERS = {"hbosshit", "hsethit"}
 BOSS_DECISION_SKIP_TRIGGERS = {"hbossskip", "hskipboss", "hsetskip"}
@@ -1600,8 +1601,8 @@ BOSS_BOARD_OPTIONS = (
     ("hit_day", "Global · Daily one-ticket hits"),
     ("hit_all", "Global · All-time one-ticket hits"),
 )
-BOSS_BOARD_PAGE_SIZE = 10
-BOSS_BOARD_LIMIT = 20
+BOSS_BOARD_PAGE_SIZE = 20
+SINGLE_PAGE_HIT_BOARDS = {"hit_day", "hit_all"}
 
 
 def boss_board_name(guild: discord.Guild) -> str:
@@ -1626,6 +1627,9 @@ class BossLeaderboardView(discord.ui.View):
         self.add_item(picker)
         self.page = 0
         self.set_page_controls(0, 1)
+        if board in SINGLE_PAGE_HIT_BOARDS:
+            for control in (self.previous, self.page_number, self.next):
+                self.remove_item(control)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.owner_id:
@@ -2323,7 +2327,7 @@ class BossGenerator(commands.Cog):
                 "leave the channel empty to disable reports.\n"
                 f"• `{helper_command(helper_prefix, 'boss report')}` — repost the latest "
                 "completed daily report in the current channel.\n"
-                f"• `{helper_command(helper_prefix, 'boss leaderboard')}` or `/boss-leaderboard` — browse boss rankings."
+                f"• `{helper_command(helper_prefix, 'top')}` or `/boss-leaderboard` — browse boss rankings."
             ),
             inline=False,
         )
@@ -2750,7 +2754,7 @@ class BossGenerator(commands.Cog):
                 "`/boss-decision-role`, fighter pings with `/boss-fighter-role`, and "
                 "daily reset reports with `/boss-report-channel`. Repost the latest "
                 f"completed report with `{boss_report}`.\n"
-                f"Browse rankings with `{helper_command(helper_prefix, 'boss leaderboard')}` "
+                f"Browse rankings with `{helper_command(helper_prefix, 'top')}` "
                 f"(`{helper_command(helper_prefix, 'leaderboard')}`) or `/boss-leaderboard`."
             ),
             inline=False,
@@ -3133,10 +3137,11 @@ class BossGenerator(commands.Cog):
                 title = f"{boss_board_name(guild)} · Top hitters"
         embed = discord.Embed(title=title, color=0x5865F2)
         lines = []
+        pages = 1
         if board == "daily":
             lines = [
                 f"`{rank:>2}  {wins:>7,}` {boss_board_name(guild)}"
-                for rank, wins, guild, _ in self.boss_win_standings(cycle)[:BOSS_BOARD_LIMIT]
+                for rank, wins, guild, _ in self.boss_win_standings(cycle)
             ]
         elif board == "lifetime":
             rows = sorted(
@@ -3146,25 +3151,44 @@ class BossGenerator(commands.Cog):
             )
             lines = [
                 f"`{rank:>2}  {total:>7,}` {boss_board_name(guild)}"
-                for rank, (total, guild) in enumerate(rows[:BOSS_BOARD_LIMIT], 1) if total > 0
+                for rank, (total, guild) in enumerate(rows, 1) if total > 0
             ]
         else:
             tracker = self.bot.get_cog("TicketTracker")
             if tracker is not None:
-                lines = await tracker.damage_leaderboard(board, cycle, guild_id, limit=BOSS_BOARD_LIMIT)
+                lines, page, pages = await tracker.damage_leaderboard_page(
+                    board, cycle, guild_id, page=page, limit=BOSS_BOARD_PAGE_SIZE,
+                )
+        if board in {"daily", "lifetime"}:
+            pages = max(1, (len(lines) + BOSS_BOARD_PAGE_SIZE - 1) // BOSS_BOARD_PAGE_SIZE)
+            page = max(0, min(page, pages - 1))
+            start = page * BOSS_BOARD_PAGE_SIZE
+            lines = lines[start:start + BOSS_BOARD_PAGE_SIZE]
+        elif not lines:
+            page = 0
         period = "All time" if board in {"lifetime", "hit_all"} else f"{cycle} · Pacific"
-        pages = max(1, (len(lines) + BOSS_BOARD_PAGE_SIZE - 1) // BOSS_BOARD_PAGE_SIZE)
-        page = max(0, min(page, pages - 1))
-        start = page * BOSS_BOARD_PAGE_SIZE
         heading = {
-            "server": f"`{'#':>2}  {'Damage':>10}  {'Tix':>4}`  **Player**",
+            "server": f"`{'#':>3}` `{'Damage':>10}` `{'Tix':>3}` **Player**",
             "daily": "` #  Defeated`  **Server**",
             "lifetime": "` #  Defeated`  **Server**",
-        }.get(board, f"`{'#':>2}  {'Damage':>10}`  **Server**")
-        embed.description = f"**{period}**\n\n" + (
-            heading + "\n" + "\n".join(lines[start:start + BOSS_BOARD_PAGE_SIZE])
-            if lines else "No recorded results yet."
-        )
+        }.get(board, f"`{'#':>3}` `{'Damage':>10}` **Server**")
+        prefix = f"**{period}**\n\n"
+        # Discord limits embed descriptions to 4096 characters. Preserve all
+        # twenty rows and their first scroll; sacrifice only extra scrolls.
+        description_size = len(prefix) + len(heading) + sum(len(line) + 1 for line in lines)
+        if board == "server" and description_size > 4096:
+            for keep in (2, 1):
+                for i in range(len(lines) - 1, -1, -1):
+                    scrolls = list(re.finditer(r" \[📜\]\(https://owobot\.com/battle-log\?uuid=[0-9a-f-]+\)", lines[i]))
+                    if len(scrolls) > keep:
+                        shortened = lines[i][:scrolls[keep].start()]
+                        description_size -= len(lines[i]) - len(shortened)
+                        lines[i] = shortened
+                    if description_size <= 4096:
+                        break
+                if description_size <= 4096:
+                    break
+        embed.description = prefix + (heading + "\n" + "\n".join(lines) if lines else "No recorded results yet.")
         if board == "server":
             embed.add_field(
                 name="Missing a hit?",
@@ -4262,7 +4286,7 @@ class BossGenerator(commands.Cog):
                     if is_prefix_boss_report_trigger(message.content, helper_prefix):
                         await self.send_latest_boss_report(message)
                         return
-                    if matches_helper_command(message.content, helper_prefix, {"hleaderboard", "hbossleaderboard"}):
+                    if matches_helper_command(message.content, helper_prefix, PREFIX_BOSS_LEADERBOARD_TRIGGERS):
                         view = BossLeaderboardView(self, message.guild.id, message.author.id, True)
                         await safe_reply(
                             message, embed=await view.render(),

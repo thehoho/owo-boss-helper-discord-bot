@@ -97,6 +97,7 @@ class TeamXPSnapshot:
     members: tuple[TeamMember, ...]
     pets: tuple[PetXPState, ...]
     streak: int
+    pet_aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -505,7 +506,7 @@ def parse_battle_result(text: str) -> BattleResult | None:
     # Read only the result footer, not a team name, opponent name, or a stats field.
     footer = re.search(
         r"(?im)^[ \t]*(?:you (?:win|won|lose|lost)\b|(?:the )?battle (?:was|ended)\b|"
-        r"you (?:tie|tied|drew)\b|(?:tie|draw)\b)[^\n]*\|\s*Streak\s*:\s*([\d,]+)[*!` \t]*$",
+        r"you (?:tie|tied|drew)\b|it's a tie\b|(?:tie|draw)\b)[^\n]*\|\s*Streak\s*:\s*([\d,]+)[*!` \t]*$",
         (text or "").replace("`", "").replace("*", ""),
     )
     if footer is None:
@@ -520,11 +521,16 @@ def parse_battle_result(text: str) -> BattleResult | None:
         outcome = "tie"
     else:
         return None
-    xp_match = re.search(r"\+\s*([\d,]+)\s*xp\b", normalized, re.IGNORECASE)
+    xp_match = re.search(
+        r"\|\s*((?:\+\s*[\d,]+\s*(?:bonus\s+)?(?:xp\b)?\s*)+)(?<=xp)(?=\s*[!|])",
+        normalized,
+        re.IGNORECASE,
+    )
     return BattleResult(
         outcome=outcome,
         streak=parse_number(footer.group(1)),
-        xp=parse_number(xp_match.group(1)) if xp_match else None,
+        xp=sum(parse_number(amount) for amount in re.findall(r"\+\s*([\d,]+)", xp_match[1]))
+        if xp_match else None,
     )
 
 
@@ -537,11 +543,19 @@ def parse_team_xp_snapshot(text: str) -> TeamXPSnapshot | None:
     matches = list(section_re.finditer(cleaned))
     member_by_position = {member.position: member for member in parsed.members}
     pets: list[PetXPState] = []
+    pet_aliases: dict[int, str] = {}
+    unreadable_alias = False
     for index, match in enumerate(matches):
         position = int(match.group(1))
         member = member_by_position.get(position)
         if member is None:
             continue
+        heading_text = (match.group(2) or "").strip(" *_")
+        alias = re.match(r"<a?:([A-Za-z0-9_]{1,32}):\d{15,22}>", heading_text)
+        if alias:
+            pet_aliases[position] = alias[1].casefold()
+        elif heading_text.casefold() not in {"", "none", "empty", "no pet"}:
+            unreadable_alias = True
         end = matches[index + 1].start() if index + 1 < len(matches) else len(cleaned)
         section = f"{match.group(2) or ''}\n{cleaned[match.end():end]}"
         level_match = re.search(r"\bLvl\.?\s*(\d{1,3})\b", section, re.IGNORECASE)
@@ -572,6 +586,7 @@ def parse_team_xp_snapshot(text: str) -> TeamXPSnapshot | None:
         members=parsed.members,
         pets=tuple(sorted(pets, key=lambda pet: pet.position)),
         streak=parse_number(streak_match.group(1)) if streak_match else 0,
+        pet_aliases=tuple(pet_aliases.values()) if not unreadable_alias else (),
     )
 
 
@@ -1590,6 +1605,40 @@ class TeamLevelForecastView(discord.ui.View):
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
 
+class GrindingRosterView(discord.ui.View):
+    def __init__(self, cog: "XPTools", owner_id: int, pets: tuple[str, ...]) -> None:
+        super().__init__(timeout=TEAM_TOOLS_SECONDS)
+        self.cog = cog
+        self.owner_id = owner_id
+        self.pets = pets
+
+    @discord.ui.select(
+        placeholder="Which team is this?",
+        options=[
+            discord.SelectOption(label="Active team", value="active"),
+            discord.SelectOption(label="Secondary team", value="secondary"),
+        ],
+    )
+    async def choose(self, interaction: discord.Interaction, select: discord.ui.Select) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Open your own team tools first.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        role = select.values[0]
+        analytics = self.cog.bot.get_cog("GrindingReports")
+        saved = analytics is not None and await analytics.save_roster(self.owner_id, role, self.pets)
+        if saved:
+            pets = ", ".join(f"`{alias}`" for alias in self.pets)
+            await interaction.edit_original_response(
+                content=f"Saved your **{role} team** for grinding reports: {pets}.", view=None,
+            )
+        else:
+            await interaction.edit_original_response(
+                content="Turn on tracking with `/grinding-report` before saving a roster.", view=None,
+            )
+        self.stop()
+
+
 class TeamXPToolsView(discord.ui.View):
     def __init__(
         self,
@@ -1708,6 +1757,25 @@ class TeamXPToolsView(discord.ui.View):
         await interaction.response.send_message(
             f"Reply directly to the OwO team message with "
             f"`{helper_alias(self.helper_prefix, 'ht')} C <name>` to import and save it as a team.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Save XP roster", style=discord.ButtonStyle.secondary, row=1)
+    async def save_xp_roster(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        analytics = self.cog.bot.get_cog("GrindingReports")
+        if analytics is None or self.owner_id not in analytics.enabled:
+            await interaction.response.send_message(
+                "Turn on tracking with `/grinding-report` before saving a roster.", ephemeral=True,
+            )
+            return
+        if not self.snapshot.pet_aliases:
+            await interaction.response.send_message(
+                "I couldn't read every pet on this OwO team page.", ephemeral=True,
+            )
+            return
+        await interaction.response.send_message(
+            "Choose whether this is your active or secondary team. Save both and refresh them if your teams change.",
+            view=GrindingRosterView(self.cog, self.owner_id, self.snapshot.pet_aliases),
             ephemeral=True,
         )
 
@@ -2283,7 +2351,7 @@ class XPTools(commands.Cog):
                 self.consume_pending(item)
         analytics = getattr(self.bot, "get_cog", lambda _: None)("GrindingReports")
         if analytics is not None and request.user_id in analytics.enabled and result.xp:
-            analytics.queue_battle(request.user_id, message.id, result.xp)
+            analytics.queue_battle(request.user_id, message, result.xp, result.outcome)
         if not profile.enabled:
             return
         owo_prefix = await get_guild_owo_prefix(request.guild_id)

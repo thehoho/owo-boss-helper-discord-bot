@@ -26,6 +26,8 @@ PACIFIC = ZoneInfo("America/Los_Angeles")
 DATABASE_FILE = Path(__file__).resolve().parent.parent / "grinding_reports.db"
 EMOJI = r"<a?:[A-Za-z0-9_]+:\d{15,22}>"
 PET_EMOJI_NAME = re.compile(r"<a?:([A-Za-z0-9_]{1,32}):\d{15,22}>")
+BATTLE_PET_ROW = re.compile(r"(?im)^[ \t]*L(?:vl)?\.?\s*\d{1,3}[ \t]+([^\n]*)")
+BATTLE_BASE_XP = {"win": 200, "tie": 100, "loss": 50}
 XP_LINE = re.compile(rf"((?:{EMOJI}[ \t]*)+)\+?[ \t]*[\x60*]*([\d,]+)[ \t]*xp", re.I)
 HUNT_XP_LINE = re.compile(rf"((?:{EMOJI}[ \t]*)+)\s*gained\s+[\x60*]*([\d,]+)[ \t]*xp", re.I)
 REWARD_LINE = re.compile(r"<a?:(weaponshard|crate|bcrate):\d{15,22}>[ \t]*[\x60*]*([\d,]+)", re.I)
@@ -55,6 +57,32 @@ def boss_rewards(text: str) -> tuple[dict[str, int], dict[str, int]]:
     return pet_xp(section), rewards
 
 
+def battle_pet_aliases(message: discord.Message) -> tuple[str, ...]:
+    """Read the OwO card's ally field; never infer pets from the enemy field."""
+    for embed in message.embeds:
+        fields = embed.fields
+        if len(fields) < 2 or fields[1].name.strip("* `").casefold() != "enemy team":
+            continue
+        rows = BATTLE_PET_ROW.findall(fields[0].value.replace("`", "").replace("*", ""))
+        aliases = [PET_EMOJI_NAME.match(row.lstrip()) for row in rows]
+        if 1 <= len(aliases) <= 3 and all(aliases):
+            return tuple(match[1].casefold() for match in aliases if match is not None)
+    return ()
+
+
+def battle_pet_xp(
+    xp: int, outcome: str, active: tuple[str, ...], rosters: dict[str, tuple[str, ...]],
+) -> dict[str, int]:
+    pets = dict.fromkeys(active, xp)
+    if pets and pets.keys() == set(rosters.get("active", ())):
+        # The published OwO implementation grants reserve pets half the base XP.
+        # Do not use the card total here; it can include an explicit battle bonus.
+        reserve_xp = BATTLE_BASE_XP[outcome] // 2
+        for alias in rosters.get("secondary", ()):
+            pets.setdefault(alias, reserve_xp)
+    return pets
+
+
 class GrindingStore:
     def __init__(self, path: Path):
         self.path = path
@@ -68,6 +96,10 @@ class GrindingStore:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS grinding_profiles (user_id INTEGER PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS grinding_rosters (
+                    user_id INTEGER, role TEXT, pets TEXT,
+                    PRIMARY KEY(user_id, role)
+                );
                 CREATE TABLE IF NOT EXISTS grinding_events (
                     user_id INTEGER, day TEXT, source TEXT, event_id TEXT,
                     pet_xp TEXT, rewards TEXT, battle_xp INTEGER,
@@ -86,6 +118,20 @@ class GrindingStore:
             "DELETE FROM grinding_profiles WHERE user_id=?",
             (user_id,),
         )
+
+    def save_roster(self, user_id: int, role: str, pets: tuple[str, ...]) -> bool:
+        return bool(self.query(
+            """INSERT OR REPLACE INTO grinding_rosters
+               SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM grinding_profiles WHERE user_id=?)
+               RETURNING role""",
+            (user_id, role, json.dumps(pets), user_id),
+        ))
+
+    def rosters(self, user_id: int) -> dict[str, tuple[str, ...]]:
+        return {
+            role: tuple(json.loads(pets))
+            for role, pets in self.query("SELECT role, pets FROM grinding_rosters WHERE user_id=?", (user_id,))
+        }
 
     def record(self, user_id: int, day: str, source: str, event_id: str,
                pets: dict[str, int], rewards: dict[str, int], battle_xp: int) -> None:
@@ -124,7 +170,7 @@ def render_report(day: str, report: dict, bot: commands.Bot | None = None) -> di
     if pets:
         embed.description = f"**{sum(xp for _, xp in pets):,} pet XP recorded**\n\n{embed.description}"
     if report["battle_xp"]:
-        embed.add_field(name="Battle XP shown by OwO", value=f"**{report['battle_xp']:,} XP** · no per-pet breakdown", inline=False)
+        embed.add_field(name="Unassigned battle XP", value=f"**{report['battle_xp']:,} XP** · no per-pet breakdown", inline=False)
     rewards = report["rewards"]
     if rewards:
         embed.add_field(
@@ -134,7 +180,7 @@ def render_report(day: str, report: dict, bot: commands.Bot | None = None) -> di
                            if rewards.get(key)),
             inline=False,
         )
-    embed.set_footer(text="Bosses, normal hunts and battles only. HuntBot XP is excluded.")
+    embed.set_footer(text="Bosses, normal hunts and battles. HuntBot and hidden battle bonuses are not counted.")
     return embed
 
 
@@ -144,20 +190,30 @@ class GrindingReports(commands.Cog):
         self.store = GrindingStore(DATABASE_FILE)
         self.enabled: set[int] = set()
         self.hunts: dict[int, list[tuple[float, int, int, tuple[str, ...]]]] = {}
-        self.battles: asyncio.Queue[tuple[int, int, int]] = asyncio.Queue(maxsize=512)
+        self.battles: asyncio.Queue[tuple[int, int, int, str, tuple[str, ...]]] = asyncio.Queue(maxsize=512)
         self.battle_task: asyncio.Task | None = None
 
-    def queue_battle(self, user_id: int, message_id: int, xp: int) -> None:
+    def queue_battle(self, user_id: int, message: discord.Message, xp: int, outcome: str) -> None:
         if not self.battles.full():
-            self.battles.put_nowait((user_id, message_id, xp))
+            self.battles.put_nowait((user_id, message.id, xp, outcome, battle_pet_aliases(message)))
 
     async def record_battles(self) -> None:
         while True:
-            user_id, message_id, xp = await self.battles.get()
+            user_id, message_id, xp, outcome, active = await self.battles.get()
             try:
-                await self.record(user_id, "battle", str(message_id), discord.utils.snowflake_time(message_id), battle_xp=xp)
+                rosters = await asyncio.to_thread(self.store.rosters, user_id) if active else {}
+                pets = battle_pet_xp(xp, outcome, active, rosters)
+                await self.record(
+                    user_id, "battle", str(message_id), discord.utils.snowflake_time(message_id),
+                    pets=pets, battle_xp=0 if pets else xp,
+                )
             except sqlite3.Error:
                 logging.getLogger(__name__).exception("Could not store battle XP")
+            finally:
+                self.battles.task_done()
+
+    async def save_roster(self, user_id: int, role: str, pets: tuple[str, ...]) -> bool:
+        return await asyncio.to_thread(self.store.save_roster, user_id, role, pets)
 
     def remember_hunt(self, message: discord.Message) -> None:
         now = time.monotonic()
@@ -251,7 +307,11 @@ class GrindingReports(commands.Cog):
                 self.enabled.add(user_id)
             else:
                 self.enabled.discard(user_id)
-            await interaction.followup.send("Daily grinding reports are on." if enabled else "Tracking and daily DMs are off.", ephemeral=True)
+            await interaction.followup.send(
+                "Daily grinding reports are on. To count secondary-team battle XP, open the XP tools "
+                "on each OwO team page and choose **Save XP roster**."
+                if enabled else "Tracking and daily DMs are off.", ephemeral=True,
+            )
             return
         day = (datetime.now(PACIFIC).date() - timedelta(days=action == "yesterday")).isoformat()
         report = await asyncio.to_thread(self.store.report, day, user_id)

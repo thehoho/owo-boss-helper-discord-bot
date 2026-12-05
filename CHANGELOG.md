@@ -1,3 +1,9 @@
+## v0.16.27-beta - Per-pet battle XP and leaderboard updates
+
+- Grinding reports credit battle XP per active pet. Saving both XP rosters in Team XP Tools also counts secondary pets at half base XP.
+- Single-ticket leaderboards show the global top 20 on one page. The local leaderboard lets players browse all recorded hitters, 20 per page, with separate numeric cells.
+- Added `h top` as a shortcut for `h leaderboard`.
+
 ## v0.16.26-beta - Leaderboard pagination and layout
 
 - Boss leaderboards show up to 20 results with previous/next navigation and a page counter. Damage and ticket counts are aligned while scroll links stay clickable.
