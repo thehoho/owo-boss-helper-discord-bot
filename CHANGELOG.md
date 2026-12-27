@@ -1,3 +1,7 @@
+## Hosted moderation rollout
+
+- Enable manual boss locks and optional Discord AutoMod across servers. Require a live boss status, not an inventory scan. Post one concise lock notice with the current Neon command when available.
+
 ## v0.16.31-beta - Boss responsiveness, temporary locks and HP pairs
 
 - Move HP recognition and serialized atomic config writes off the event loop, reuse recognition by image content, and reduce duplicate prefix reads and status polls.

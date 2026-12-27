@@ -21,7 +21,7 @@ Run `/setup-guide` in a server with the bot. The default text prefix is `h`; ser
 
 Show a fresh `owo boss` status, then open all three `owo boss i` pages. Copy the single Neon command including `-hp 350920/536006 292302/487325 274259/458088 -m`. If HP cannot be verified the helper asks you to retry.
 
-Boss moderation is disabled by default, pending controlled tests. On allowlisted test servers, administrators or configured decision roles can use `h boss lock` and `h boss unlock` with the server's Helper prefix. Display cleanup and optional AutoMod are separately gated. See [setup and limitations](docs/REFERENCE.md#temporary-boss-lock).
+Boss moderation is available on all servers using the hosted bot. After showing an active `owo boss` card, administrators or configured decision roles can use `h boss lock` and `h boss unlock` with their server's Helper prefix. The lock includes the current Neon blueprint if available. See [permissions and limitations](docs/REFERENCE.md#temporary-boss-lock).
 
 ## Documentation
 

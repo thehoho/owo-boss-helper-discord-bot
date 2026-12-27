@@ -24,8 +24,17 @@ def active_key(config):
 
 def locked(config):
     key = active_key(config)
-    return bool(key and key == config.get("boss_lock") == config.get("generated_boss_bound_expiry")
-                == config.get("blueprint_verified_expiry") and config.get("generated_boss_command"))
+    return bool(key and key == config.get("boss_lock"))
+
+
+def current_inventory(config):
+    key = active_key(config)
+    return bool(key and key == config.get("generated_boss_bound_expiry") == config.get("blueprint_verified_expiry"))
+
+
+def matches_inventory(config, found):
+    return bool(found and current_inventory(config)
+                and config.get("blueprint_titles", {}).get(str(found[0])) == found[1])
 
 
 def clear_lock(config):
@@ -88,13 +97,19 @@ def remember(config, channel, message, key, kind):
     return True
 
 
-def notice(config):
-    from .boss_generator import format_blueprint
+def notice(config, *, removed, recent):
+    from .boss_generator import format_blueprint, HP_RETRY
     key = config["boss_lock"]
-    blueprint = format_blueprint(config["generated_boss_command"], config.get("generated_boss_max_hp"),
-                                 config.get("generated_boss_unknown"))
-    return ("🔒 This boss has been locked!\nThis boss is too difficult, so please save your tickets.\n"
-            f"The boss expires <t:{key}:R> (<t:{key}:t>).\n\nNeon Blueprint\n{blueprint}")
+    rule = config.get("helper_rule") or {}
+    mode = "enabled" if rule.get("id") and rule.get("key") == key else "unavailable"
+    cards = "Boss cards removed." if removed else "No boss cards removed."
+    line = f"🔒 Locked until <t:{key}:t>. {cards} AutoMod {mode}."
+    if recent and current_inventory(config):
+        blueprint = format_blueprint(config.get("generated_boss_command"), config.get("generated_boss_max_hp"),
+                                     config.get("generated_boss_unknown"))
+        if blueprint != HP_RETRY and len(line) + 1 + len(blueprint) <= 2000:
+            return f"{line}\n{blueprint}"
+    return line
 
 
 class BossLockMixin(AutoModMixin):
@@ -131,23 +146,15 @@ class BossLockMixin(AutoModMixin):
             key = active_key(config)
             if not key:
                 return await reply("No verified active boss. Show an active OwO boss status first.")
-            if (key != config.get("generated_boss_bound_expiry") or key != config.get("blueprint_verified_expiry")
-                    or not self.has_recent_generated_boss_command(guild.id)):
-                return await reply("Generate a Neon blueprint for this boss first: open all three `owo boss i` pages.")
             # Confirm the current occurrence before enabling destructive actions.
-            from .boss_generator import fetch_raw_message, format_blueprint, HP_RETRY
-            if format_blueprint(config["generated_boss_command"], config.get("generated_boss_max_hp"),
-                                config.get("generated_boss_unknown")) == HP_RETRY:
-                return await reply(HP_RETRY)
+            from .boss_generator import fetch_raw_message
             cid, mid = config["active_boss_channel_id"], config["active_boss_message_id"]
             current = await fetch_raw_message(self.bot, cid, mid)
-            if not current or status_key(current) != key or active_key(config) != key:
-                return await reply("Could not verify this boss. Show a fresh OwO status and try again.")
-            remember(config, cid, mid, key, "status")
-            if (config.get("blueprint_verified_expiry") != key or config.get("generated_boss_bound_expiry") != key
+            if (not current or status_key(current) != key or active_key(config) != key
                     or int(current.get("id") or 0) != mid or int(current.get("channel_id") or 0) != cid
                     or int(current.get("guild_id") or guild.id) != guild.id):
-                return await reply("The blueprint changed. Generate it again for this active boss.")
+                return await reply("Could not verify this boss. Show a fresh OwO status and try again.")
+            remember(config, cid, mid, key, "status")
             config["boss_lock"] = key
             config["moderated_expiry"] = key
             try:
@@ -157,18 +164,15 @@ class BossLockMixin(AutoModMixin):
                 config.pop("moderated_expiry", None)
                 raise
         self.start_guild_boss_watcher(guild.id)
-        blocked = await self.enable_rule(guild, config, key)
-        if active_key(config) == key and config.get("decision_message_id"):
+        await self.enable_rule(guild, config, key)
+        if locked(config) and config.get("boss_lock") == key and config.get("decision_message_id"):
             await self.clear_boss_decision_message(guild.id)
         count = await self.sweep_cards(guild.id, key)
         count += await self.reconcile_cards(guild, config, key)
         if locked(config) and config.get("boss_lock") == key:
             if str(message.channel.id) not in config.get("lock_notices", {}):
-                await self.send_lock_notice(message.channel, config)
+                await self.send_lock_notice(message.channel, config, removed=bool(count))
                 await self.persist_config()
-            mode = "AutoMod enabled." if blocked else "AutoMod not confirmed; display cleanup only."
-            await reply(f"Locked until <t:{key}:R>. Removed {count} verified card(s). {mode} "
-                        "Limited coverage: inaccessible, older or unverified cards may remain.")
 
     async def reconcile_cards(self, guild, config, key):
         """One bounded pass, only on activation/recovery. Never search ordinary chat for triggers."""
@@ -215,7 +219,7 @@ class BossLockMixin(AutoModMixin):
                     kind = "status"
                 elif anchored and requested and 0 <= (message.created_at - requested).total_seconds() <= 15:
                     found = inventory_title(data)
-                    if not found or config.get("blueprint_titles", {}).get(str(found[0])) != found[1]:
+                    if not matches_inventory(config, found):
                         continue
                     requested = False
                     kind = "inventory"
@@ -283,7 +287,7 @@ class BossLockMixin(AutoModMixin):
                         tracker.queue_boss_snapshot_data(guild_id, cid, mid, data)
                 else:
                     found = inventory_title(data)
-                    if not found or config.get("blueprint_titles", {}).get(str(found[0])) != found[1]:
+                    if not matches_inventory(config, found):
                         return False
                 if (not enabled(guild_id) or not locked(config) or config["boss_lock"] != key
                         or config.get("boss_cards", {}).get(str(mid)) != card
@@ -306,14 +310,16 @@ class BossLockMixin(AutoModMixin):
                         except discord.HTTPException:
                             logger.warning("Could not clean up a helper reply after boss lock")
                 if locked(config) and config["boss_lock"] == key:
-                    await self.send_lock_notice(channel, config)
+                    await self.send_lock_notice(channel, config, removed=True)
                 await self.persist_config()
                 return True
 
-    async def send_lock_notice(self, channel, config):
+    async def send_lock_notice(self, channel, config, *, removed=None):
         notices = config.setdefault("lock_notices", {})
         previous = notices.get(str(channel.id))
-        content = notice(config)
+        if removed is None:  # HP-only refresh; preserve the original cleanup result.
+            removed = (previous or {}).get("removed", False)
+        content = notice(config, removed=removed, recent=self.has_recent_generated_boss_command(channel.guild.id))
         if previous and previous["content"] == content and time.time() - previous["at"] < 30:
             return
         try:
@@ -321,6 +327,7 @@ class BossLockMixin(AutoModMixin):
                 await channel.get_partial_message(previous["id"]).edit(
                     content=content, allowed_mentions=discord.AllowedMentions.none())
                 previous["content"] = content
+                previous["removed"] = removed
                 return
             sent = await channel.send(content, allowed_mentions=discord.AllowedMentions.none())
             if config.get("lock_notices") is not notices:
@@ -331,7 +338,7 @@ class BossLockMixin(AutoModMixin):
                     await channel.get_partial_message(previous["id"]).delete()
                 except discord.HTTPException:
                     pass
-            notices[str(channel.id)] = {"id": sent.id, "at": time.time(), "content": content}
+            notices[str(channel.id)] = {"id": sent.id, "at": time.time(), "content": content, "removed": removed}
             if len(notices) > CARD_LIMIT:
                 del notices[next(iter(notices))]
         except discord.HTTPException:

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from cogs import boss_generator as bg
 from cogs.boss_lock import locked, remember, status_key, new_occurrence
-from cogs.boss_automod import display_pattern
+from cogs.boss_automod import display_pattern, enabled
 
 
 class GuildSandbox(unittest.IsolatedAsyncioTestCase):
@@ -76,6 +76,32 @@ class GuildSandbox(unittest.IsolatedAsyncioTestCase):
             remember(self.config, 10, 100, self.expiry, "status")
             self.assertEqual(await self.cog.sweep_cards(1, self.expiry), 0)
             self.fetch.assert_not_called()
+
+    async def test_global_rollout_single_notice_and_unlock(self):
+        self.guild.me = NS(guild_permissions=NS(manage_guild=True))
+        self.guild.create_automod_rule = AsyncMock(return_value=NS(id=47))
+        self.cog.bot.user = NS(id=99)
+        self.cog.bot.get_guild = lambda _: self.guild
+        with patch.dict("os.environ", BOSS_LOCK_GUILDS="*", BOSS_AUTOMOD_GUILDS="*"), patch(
+                "cogs.boss_automod.get_guild_owo_prefix", return_value="w"):
+            self.assertTrue(enabled(23456))
+            self.assertTrue(enabled(23456, "BOSS_AUTOMOD_GUILDS"))
+            await self.cog.on_message(self.msg)
+            self.channels[10].send.assert_awaited_once()
+            self.assertEqual(self.channels[10].send.await_args.args[0],
+                             f"🔒 Locked until <t:{self.expiry}:t>. Boss cards removed. AutoMod enabled.\n"
+                             "`neon b myself vs a, b, c -hp 1/12345 2/23456 3/34567 -m`")
+            self.reply.assert_not_called()
+            args = self.guild.create_automod_rule.await_args.kwargs
+            rule = NS(id=47, creator_id=99, name=args["name"], trigger=args["trigger"], delete=AsyncMock())
+            self.guild.fetch_automod_rules = AsyncMock(return_value=[rule])
+            await self.cog.lock_command(self.msg, True)
+            rule.delete.assert_awaited_once()
+            self.messages[1010].delete.assert_awaited_once()
+            self.assertFalse(locked(self.config))
+        with patch.dict("os.environ", BOSS_LOCK_GUILDS="1, *, 2"):
+            self.assertTrue(enabled(2))
+            self.assertFalse(enabled(3))
 
     async def test_automod_exact_commands_and_ownership(self):
         for prefix in ("w", "g", "o", "?", "$", ".", "!!"):
@@ -149,7 +175,7 @@ class GuildSandbox(unittest.IsolatedAsyncioTestCase):
             self.messages[mid].delete.assert_awaited_once()
         self.assertNotIn(130, self.messages)
         self.assertIn("-hp 1/12345 2/23456 3/34567 -m", self.channels[20].send.await_args.args[0])
-        self.assertIn(f"<t:{self.expiry}:R>", self.channels[10].send.await_args.args[0])
+        self.assertIn(f"<t:{self.expiry}:t>", self.channels[10].send.await_args.args[0])
         self.assertEqual(self.tracker.queue_boss_snapshot_data.call_count, 2)
         self.cog.cooldown_config["1"] = copy.deepcopy(self.config)
         self.assertTrue(locked(self.cog.cooldown_config["1"]))
@@ -170,15 +196,35 @@ class GuildSandbox(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(113, self.messages)
         self.assertFalse(await self.cog.remove_display(2, 10, 111, self.card(mid=111)))
 
-    async def test_missing_blueprint_old_expiry_and_stale_confirm(self):
-        self.config.pop("blueprint_verified_expiry")
+    async def test_optional_blueprint_never_shows_old_or_invalid_command(self):
+        for change in ({"blueprint_verified_expiry": None}, {"generated_boss_bound_expiry": self.expiry-1},
+                       {"generated_boss_created_at": 1}, {"generated_boss_unknown": [2]},
+                       {"generated_boss_command": "invalid"}, {"generated_boss_command": None}):
+            with self.subTest(change=change):
+                self.cog.cooldown_config["1"] = config = dict(self.config, **change)
+                await self.cog.lock_command(self.msg, False)
+                self.assertTrue(locked(config))
+                self.assertEqual(self.channels[10].send.await_args.args[0],
+                                 f"🔒 Locked until <t:{self.expiry}:t>. Boss cards removed. AutoMod unavailable.")
+
+    async def test_no_blueprint_no_inventory_deletion_or_false_success(self):
+        for k in ("generated_boss_command", "blueprint_verified_expiry", "generated_boss_bound_expiry"):
+            self.config.pop(k)
+        self.channels[10].permissions_for.return_value.manage_messages = False
         await self.cog.on_message(self.msg)
-        self.assertIn("blueprint", self.reply.await_args.args[1])
-        self.config["blueprint_verified_expiry"] = self.expiry
-        self.config["generated_boss_bound_expiry"] -= 1
-        await self.cog.on_message(self.msg)
-        self.fetch.assert_not_called()
-        self.config["generated_boss_bound_expiry"] = self.expiry
+        self.assertTrue(locked(self.config))
+        self.assertEqual(self.channels[10].send.await_args.args[0],
+                         f"🔒 Locked until <t:{self.expiry}:t>. No boss cards removed. AutoMod unavailable.")
+        await self.cog.send_lock_notice(self.channels[10], self.config)
+        self.assertNotIn(1010, self.messages)
+        session = bg.BossSession(99, 20)
+        session.expiry, session.trigger_id = self.expiry, 200
+        data = dict(self.card(cid=20, mid=201), content="## Lvl 30 Epic Pig\n### Staff **Wear:** worn",
+                    components=[{"label":"1/3"}], attachments=[{"url":"https://fixture.invalid/pig.png"}])
+        self.assertFalse(await self.cog.observe_display(1, 20, 201, data, session))
+        self.assertNotIn(201, self.messages)
+
+    async def test_stale_confirm(self):
         self.fetch.side_effect = None
         self.fetch.return_value = None
         await self.cog.on_message(self.msg)

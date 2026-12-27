@@ -17,7 +17,9 @@ Cooldown tracker:
 from __future__ import annotations
 
 import asyncio
-from .boss_lock import BossLockMixin, active_key, locked, new_occurrence, remember, status_key, inventory_title
+from .boss_lock import (
+    BossLockMixin, active_key, locked, new_occurrence, remember, status_key, inventory_title, matches_inventory,
+)
 from .boss_automod import enabled as moderation_enabled
 import os
 from copy import deepcopy
@@ -2438,8 +2440,8 @@ class BossGenerator(BossLockMixin, commands.Cog):
                 f"• `/boss-decision-role` — roles allowed to use `{boss_hit}`, "
                 f"`{boss_skip}`, and sticky controls. Decision roles are not pinged.\n"
                 f"• Admins or decision roles: `{helper_command(helper_prefix, 'boss lock')}` / "
-                f"`{helper_command(helper_prefix, 'boss unlock')}` after status + blueprint (test servers only). "
-                "Grant View Channel, Read Message History, Send Messages and Manage Messages.\n"
+                f"`{helper_command(helper_prefix, 'boss unlock')}` after an active status. Blueprint optional. "
+                "Grant View Channel, Read Message History, Send Messages and Manage Messages; Manage Server for AutoMod.\n"
                 "• `/boss-fighter-role` — optional persistent role ping after **HIT**. "
                 "Make each fighter role mentionable, or grant the bot **Mention "
                 "@everyone, @here, and All Roles** in the boss-alert channel."
@@ -4225,8 +4227,7 @@ class BossGenerator(BossLockMixin, commands.Cog):
             await self.persist_config()
         if locked(config):
             if kind == "inventory" and session:
-                page, title = inventory_title(data)
-                if config.get("blueprint_titles", {}).get(str(page)) != title:
+                if not matches_inventory(config, inventory_title(data)):
                     return False
                 if active_sessions.get(cid) is session:
                     active_sessions.pop(cid, None)

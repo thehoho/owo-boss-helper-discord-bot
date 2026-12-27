@@ -1,4 +1,4 @@
-"""Optional, explicitly allowlisted display-command blocking. Never edit a staff rule."""
+"""Operator-controlled display-command blocking. Never edit a staff rule."""
 import asyncio
 import logging
 import os
@@ -12,8 +12,9 @@ logger = logging.getLogger(__name__)
 
 
 def enabled(guild_id, feature="BOSS_LOCK_GUILDS"):
-    # No wildcard, implicit enablement or guild-supplied configuration.
-    return str(int(guild_id)) in {s.strip() for s in os.getenv(feature, "").split(",")}
+    # Only a standalone operator-supplied wildcard enables all guilds.
+    scope = os.getenv(feature, "").strip()
+    return scope == "*" or str(int(guild_id)) in {s.strip() for s in scope.split(",")}
 
 
 def display_pattern(prefix):
