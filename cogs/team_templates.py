@@ -1152,9 +1152,12 @@ class TeamTemplateStore:
     ) -> str:
         prefix = normalize_owo_prefix(owo_prefix) or OWO_PREFIX_DEFAULT
         async with self.lock:
-            return await asyncio.to_thread(
+            from .owo_prefix import invalidate_owo_prefix
+            result = await asyncio.to_thread(
                 self._set_guild_owo_prefix_sync, guild_id, prefix, updated_by
             )
+            invalidate_owo_prefix(guild_id)
+            return result
 
     def _set_guild_owo_prefix_sync(
         self, guild_id: int, owo_prefix: str, updated_by: int

@@ -4507,6 +4507,8 @@ class TicketTracker(commands.Cog):
                 if is_ticket_list_command(message.content or "", helper_prefix):
                     await self.send_ticket_list(message)
                     return
+                if not is_possible_owo_prefixed_command(message.content or "", TICKET_COMMAND_SUFFIXES):
+                    return
                 owo_prefix = await get_guild_owo_prefix(message.guild.id)
                 if is_ticket_command(message.content or "", owo_prefix):
                     armed = self.arm_ticket_request(message)
@@ -4554,6 +4556,8 @@ class TicketTracker(commands.Cog):
             cached = getattr(payload, "cached_message", None)
             if not author_id and cached is not None:
                 author_id = cached.author.id
+            if author_id and author_id != OWO_BOT_ID:
+                return
             text = extract_raw_text(data)
             remembered = getattr(self, "mailbox_owners", {}).get((payload.channel_id, payload.message_id))
             if author_id == OWO_BOT_ID:

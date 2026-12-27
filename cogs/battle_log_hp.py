@@ -31,6 +31,7 @@ class BattleLogHP:
     initial_hp: tuple[int, int, int]
     final_hp: tuple[int, int, int]
     enemy_names: tuple[str, str, str]
+    max_hp: tuple[int | None, ...] = (None, None, None)
 
 
 def extract_battle_log_uuids(text: str) -> list[str]:
@@ -75,19 +76,44 @@ def extract_battle_log_uuids_from_payload(payload: Any) -> list[str]:
     return values
 
 
-def replace_command_hp(command: str, hp_values: tuple[int, int, int]) -> str:
-    """Replace exactly the three values following -hp in a Neon command."""
-    replacement = " -hp " + " ".join(str(max(0, int(value))) for value in hp_values)
-    updated, count = re.subn(
-        r"\s-hp\s+\d+\s+\d+\s+\d+",
-        replacement,
-        command or "",
-        count=1,
-        flags=re.IGNORECASE,
-    )
-    if count != 1:
-        raise ValueError("The saved boss command does not contain exactly three HP values.")
-    return updated
+HP_ARGS = re.compile(r"(?<!\S)-hp\s+(\d+(?:/\d+)?)\s+(\d+(?:/\d+)?)\s+(\d+(?:/\d+)?)(?=\s+-|$)", re.I)
+
+
+def command_hp(command, maxima=None):
+    """Reject ambiguous or conflicting saved data. Never infer a maximum."""
+    match = HP_ARGS.search(command)
+    if not match or HP_ARGS.search(command, match.end()):
+        raise ValueError("Expected one three-slot HP argument.")
+    current, limits = [], []
+    if maxima is None:
+        maxima = (None,) * 3
+    if len(maxima) != 3:
+        raise ValueError("Expected three maxima.")
+    for token, known in zip(match.groups(), maxima):
+        left, _, right = token.partition("/")
+        if right and known is not None and int(right) != known:
+            raise ValueError("Conflicting maxima.")
+        limit = int(right) if right else known
+        if limit is not None and (type(limit) is not int or not 0 < limit <= 100_000_000 or int(left) > limit):
+            raise ValueError("Invalid HP pair.")
+        current.append(int(left))
+        limits.append(limit)
+    return current, limits
+
+
+def replace_command_hp(command, hp_values, maxima=None):
+    """Upgrade legacy slots where possible, preserving every non-HP character."""
+    _, limits = command_hp(command, maxima)
+    if len(hp_values) != 3:
+        raise ValueError("Expected three current values.")
+    match = HP_ARGS.search(command)
+    for i in (3, 2, 1):
+        value, limit = hp_values[i-1], limits[i-1]
+        if type(value) is not int or not 0 <= value <= (limit or 100_000_000):
+            raise ValueError("Invalid current HP.")
+        token = f"{value}/{limit}" if limit else str(value)
+        command = command[:match.start(i)] + token + command[match.end(i):]
+    return command
 
 
 def _base62_to_int(value: str) -> int:
@@ -278,15 +304,24 @@ def extract_battle_log_hp(payload: dict[str, Any], uuid: str) -> BattleLogHP:
         raise ValueError("Decoded battle log timestamp is invalid.")
 
     names: list[str] = []
+    maxima = []
+    initial = _validated_team_hp(initial_state, enemy_ids)
+    final = _validated_team_hp(final_state, enemy_ids)
     for enemy_id in enemy_ids:
         entry = metadata.get(enemy_id)
         name = entry.get("name") if isinstance(entry, dict) else None
         names.append(str(name or "Unknown"))
+        values = {row.get(key) for row in (entry, initial_state[enemy_id], final_state[enemy_id])
+                  if isinstance(row, dict) for key in ("maxHp", "maxHP", "max_hp")
+                  if type(row.get(key)) is int and 0 < row[key] <= 100_000_000}
+        i = len(maxima)
+        maxima.append(next(iter(values)) if len(values) == 1 and min(values) >= max(initial[i], final[i]) else None)
 
     return BattleLogHP(
         uuid=uuid.lower(),
         timestamp_ms=timestamp_ms,
-        initial_hp=_validated_team_hp(initial_state, enemy_ids),
-        final_hp=_validated_team_hp(final_state, enemy_ids),
+        initial_hp=initial,
+        final_hp=final,
+        max_hp=tuple(maxima),
         enemy_names=(names[0], names[1], names[2]),
     )

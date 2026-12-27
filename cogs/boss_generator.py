@@ -17,7 +17,12 @@ Cooldown tracker:
 from __future__ import annotations
 
 import asyncio
-import hashlib
+from .boss_lock import BossLockMixin, active_key, locked, new_occurrence, remember, status_key, inventory_title
+from .boss_automod import enabled as moderation_enabled
+import os
+from copy import deepcopy
+from functools import lru_cache
+from .boss_media import BossMedia
 import io
 import json
 import logging
@@ -37,6 +42,7 @@ from discord.ext import commands
 
 from .battle_log_hp import (
     BattleLogHP,
+    command_hp,
     extract_battle_log_hp,
     extract_battle_log_uuids_from_payload,
     replace_command_hp,
@@ -62,6 +68,7 @@ from .owo_prefix import (
     OWO_PREFIX_DEFAULT,
     get_guild_owo_prefix,
     is_owo_prefixed_command,
+    is_possible_owo_prefixed_command,
     owo_command,
 )
 from .ui_emojis import ensure_ui_emojis, ui_emoji_text
@@ -218,8 +225,17 @@ def load_cooldown_config() -> dict[str, dict[str, Any]]:
 def save_cooldown_config(data: dict[str, dict[str, Any]]) -> None:
     """Write config atomically so an interrupted write does not corrupt it."""
     temp_file = COOLDOWN_CONFIG_FILE.with_suffix(".json.tmp")
-    temp_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    with temp_file.open("w", encoding="utf-8") as stream:
+        stream.write(json.dumps(data, separators=(",", ":")))
+        stream.flush()
+        os.fsync(stream.fileno())
     temp_file.replace(COOLDOWN_CONFIG_FILE)
+    if os.name == "posix":
+        fd = os.open(COOLDOWN_CONFIG_FILE.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 # These intentionally use past-tense result wording to avoid matching instructions
@@ -756,13 +772,18 @@ def load_hp_templates() -> dict[str, list[Image.Image]]:
 
 
 def _glyph_similarity(a: Image.Image, b: Image.Image) -> float:
-    ap = list(a.getdata()); bp = list(b.getdata())
-    both = union = 0
-    for av, bv in zip(ap, bp):
-        aa, bb = av > 127, bv > 127
-        both += int(aa and bb)
-        union += int(aa or bb)
-    return both / union if union else 0.0
+    # Same >127 threshold and intersection/union, one bit per byte.
+    left, right = _mask(a.tobytes()), _mask(b.tobytes())
+    union = (left | right).bit_count()
+    return (left & right).bit_count() / union if union else 0.0
+
+
+_THRESHOLD = bytes([0] * 128 + [1] * 128)
+
+
+@lru_cache(maxsize=2048)
+def _mask(pixels: bytes) -> int:
+    return int.from_bytes(pixels.translate(_THRESHOLD), "little")
 
 
 def _best_glyph_match(
@@ -1025,13 +1046,22 @@ def _recognize_hp_run(
     return [(single_char, single_score)] if single_char is not None else []
 
 
-def read_hp_from_image_bytes(image_bytes: bytes, templates: dict[str, list[Image.Image]]) -> tuple[str | None, float]:
-    """Read the left/current HP from OwO's fixed 600x140 boss image."""
+def read_hp_from_image_bytes(image_bytes, templates):
+    """Compatibility interface for consumers needing only current HP."""
+    pair, score = read_hp_pair(image_bytes, templates)
+    return (pair[0] if pair else None), score
+
+
+def read_hp_pair(image_bytes, templates) -> tuple[tuple[str, int] | None, float]:
+    """Read both sides using the original glyph confidence and range checks."""
     if not templates:
         return None, 0.0
     try:
-        image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    except OSError:
+        source = Image.open(io.BytesIO(image_bytes))
+        if source.width > 4096 or source.height > 2048:
+            return None, 0.0
+        image = source.convert("RGB")
+    except (OSError, Image.DecompressionBombError):
         return None, 0.0
 
     # OwO's HP text lives in the lower bar. Scale coordinates for equivalent sizes.
@@ -1088,7 +1118,7 @@ def read_hp_from_image_bytes(image_bytes: bytes, templates: dict[str, list[Image
             return None, confidence
     except ValueError:
         return None, confidence
-    return current, confidence
+    return (current, int(maximum)), confidence
 
 
 def is_guild_boss_status(data: dict[str, Any]) -> bool:
@@ -1451,20 +1481,36 @@ def parse_boss(block: str) -> dict:
         return fallback
 
 
-def build_command(boss_results: list, hp_values: list) -> tuple:
+HP_RETRY = "Could not verify all three HP pairs. Reopen `owo boss i` and check all three pages."
+
+
+def build_command(boss_results: list, hp_values: list, maxima=None) -> tuple:
     all_exact=all(b.get("exact") for b in boss_results)
     command=("neon b myself vs "+", ".join(b["part"] for b in boss_results)
              +" -hp "+" ".join(hp_values)+" -m")
     if not all_exact:
         qe=max(0,min(100,round(sum(b["quality"] for b in boss_results)/len(boss_results))))
         command+=f" -qe{qe}"
-    return command, [w for b in boss_results for w in b.get("warnings",[])]
+    current, limits = command_hp(command, maxima)
+    if not all(limits):
+        raise ValueError(HP_RETRY)
+    return replace_command_hp(command, current, limits), [w for b in boss_results for w in b.get("warnings",[])]
 
 
 
 # ──────────────────────────────────────────────────────────────
 # AUTO-READ SESSION
 # ──────────────────────────────────────────────────────────────
+
+
+def format_blueprint(command, maxima=None, unknown=None):
+    try:
+        current, limits = command_hp(command, maxima)
+        if not unknown and all(limits):
+            return f"`{replace_command_hp(command, current, limits)}`"
+    except (TypeError, ValueError):
+        pass
+    return HP_RETRY
 
 
 class BossSession:
@@ -1476,7 +1522,14 @@ class BossSession:
         self.page_texts: dict[int, str] = {}
         self.hp_by_page: dict[int, str] = {}
         self.hp_confidence_by_page: dict[int, float] = {}
-        self.page_signatures: dict[int, str] = {}
+        self.max_by_page = {}
+        self.page_versions = {}
+        self.hp_versions = {}
+        self.expiry = 0
+        self.trigger_id = 0
+        self.titles = {}
+        self.started_ms = int(time.time() * 1000)
+        self.page_signatures = {}
         self.created_at = time.monotonic()
 
     @property
@@ -1531,8 +1584,9 @@ async def process_boss_page(
     boss_title: str,
     description: str,
     page_number: int | None,
-    detected_hp: str | None = None,
+    detected_hp: tuple[str, int] | None = None,
     hp_confidence: float = 0.0,
+    version_ms: int = 0,
 ) -> None:
     session = active_sessions.get(channel_id)
     if session is None:
@@ -1553,7 +1607,22 @@ async def process_boss_page(
         return
 
     parse_text = _build_parse_text(boss_title, description)
-    signature = hashlib.sha1(parse_text.encode("utf-8", errors="ignore")).hexdigest()
+    if session.page_versions.get(page_number, 0) > version_ms:
+        return
+    session.page_versions[page_number] = version_ms
+    pair = detected_hp if hp_confidence >= 0.65 else None
+    if pair is None:
+        match = re.search(r"\b([\d,]+)\s*/\s*([\d,]{3,})\b", description)
+        if match:
+            left, right = (s.replace(",", "") for s in match.groups())
+            if left.isdigit() and right.isdigit() and 0 <= int(left) <= int(right) and int(right):
+                pair = (left, int(right))
+    maximum = session.max_by_page.get(page_number)
+    if pair and (maximum is None or maximum == pair[1]):
+        session.hp_by_page[page_number], session.max_by_page[page_number] = pair
+        session.hp_confidence_by_page[page_number] = hp_confidence
+        session.hp_versions[page_number] = version_ms
+    signature = (parse_text, session.hp_by_page.get(page_number))
 
     # Repeated gateway edit events and revisiting a page are common. Ignore the
     # page only when the exact same content is already stored in that slot.
@@ -1562,8 +1631,7 @@ async def process_boss_page(
 
     is_new_page = page_number not in session.page_texts
     session.page_texts[page_number] = parse_text
-    session.hp_by_page[page_number] = detected_hp or extract_hp_from_embed(description)
-    session.hp_confidence_by_page[page_number] = hp_confidence
+    session.titles[str(page_number)] = boss_title.casefold()
     session.page_signatures[page_number] = signature
 
     action = "captured" if is_new_page else "updated"
@@ -1693,7 +1761,7 @@ class BossLeaderboardView(discord.ui.View):
         return embed
 
 
-class BossGenerator(commands.Cog):
+class BossGenerator(BossLockMixin, commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.cooldown_config = load_cooldown_config()
@@ -1709,6 +1777,12 @@ class BossGenerator(commands.Cog):
         self.battle_log_hp_cache: dict[str, tuple[float, BattleLogHP | None]] = {}
         self.http_session: aiohttp.ClientSession | None = None
         self.hp_templates = load_hp_templates()
+        self.media = BossMedia()
+        self._moderation_slots = asyncio.Semaphore(4)
+        self._rule_mutex = asyncio.Lock()
+        self._lock_task = None
+        self._guild_media = [asyncio.Semaphore(3) for _ in range(128)]
+        self._card_locks = [asyncio.Lock() for _ in range(64)]
         self.boss_sticky_refresh_tasks: dict[int, asyncio.Task[None]] = {}
         self.boss_report_task: asyncio.Task[None] | None = None
         self.boss_hp_reconcile_task: asyncio.Task[None] | None = None
@@ -1800,7 +1874,7 @@ class BossGenerator(commands.Cog):
         if role is None:
             config.pop("decision_role_id", None)
             config.pop("decision_role_ids", None)
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
             await interaction.response.send_message(
                 "✅ Cleared all boss-decision roles. Controls are now limited to members with **Manage Server**.",
                 ephemeral=True,
@@ -1816,7 +1890,7 @@ class BossGenerator(commands.Cog):
             role_ids.append(role.id)
         config["decision_role_ids"] = role_ids
         config.pop("decision_role_id", None)
-        save_cooldown_config(self.cooldown_config)
+        await self.persist_config()
         await interaction.response.send_message(
             f"✅ Added {role.mention} as a boss-decision role. Current roles: {self.role_mentions(role_ids)}.\n"
             "Run this command again with another role to add more. Leave `role` empty to clear all.",
@@ -1847,7 +1921,7 @@ class BossGenerator(commands.Cog):
             config.pop("fighter_role_ids", None)
             config.pop("fighter_role_pinged_boss_key", None)
             config.pop("fighter_roles_pinged_boss_key", None)
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
             await interaction.response.send_message(
                 "✅ Cleared all fighter ping roles. No role will be pinged when a boss is marked **HIT**.",
                 ephemeral=True,
@@ -1865,7 +1939,7 @@ class BossGenerator(commands.Cog):
         config.pop("fighter_role_id", None)
         config.pop("fighter_role_pinged_boss_key", None)
         config.pop("fighter_roles_pinged_boss_key", None)
-        save_cooldown_config(self.cooldown_config)
+        await self.persist_config()
         mention_warning = ""
         alert_channel = interaction.guild.get_channel(int(config.get("channel_id") or 0))
         bot_member = interaction.guild.me
@@ -1925,6 +1999,9 @@ class BossGenerator(commands.Cog):
             return
         helper_prefix = await get_guild_helper_prefix(guild.id)
         config = self.cooldown_config.setdefault(str(guild.id), {})
+        if locked(config):
+            await safe_reply(message, "Unlock this boss before changing the sticky.", mention_author=False)
+            return
         channel_id = int(config.get("channel_id") or 0)
         if not channel_id:
             await safe_reply(
@@ -1956,21 +2033,21 @@ class BossGenerator(commands.Cog):
 
         if action == "off":
             config["decision_sticky_disabled"] = True
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
             await self.clear_boss_decision_message(guild.id, preserve_disabled=True)
             await safe_reply(message, "✅ Boss stickies are now **off** for this server.", mention_author=False, delete_after=20)
             return
 
         if action == "on":
             config.pop("decision_sticky_disabled", None)
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
             await safe_reply(message, "✅ Boss stickies are now **on** for this server.", mention_author=False, delete_after=20)
             return
 
         if action != "set":
             return
 
-        if not self.boss_sticky_enabled(config):
+        if locked(config) or not self.boss_sticky_enabled(config):
             await safe_reply(
                 message,
                 f"Boss stickies are off. Use "
@@ -2013,7 +2090,7 @@ class BossGenerator(commands.Cog):
         config["boss_decision"] = "custom"
         config["boss_decision_by"] = message.author.id
         config["boss_decision_at"] = int(time.time())
-        save_cooldown_config(self.cooldown_config)
+        await self.persist_config()
         await self.upsert_boss_decision_message(guild.id, force_repost=True)
         confirmation = "✅ Custom sticky note saved."
         if unknown_variables:
@@ -2058,6 +2135,8 @@ class BossGenerator(commands.Cog):
         if decision not in {"hit", "skip"}:
             return "Unknown boss decision."
         config = self.cooldown_config.setdefault(str(guild_id), {})
+        if locked(config):
+            return "This boss is locked. Unlock it before changing Hit/Skip."
         if not config.get("active_boss_message_id"):
             return "There is no active guild boss to mark right now."
         now = int(time.time())
@@ -2081,11 +2160,11 @@ class BossGenerator(commands.Cog):
             if fighter_ids and int(config.get("fighter_roles_pinged_boss_key") or 0) != boss_key:
                 ping_role_ids = fighter_ids
 
-        save_cooldown_config(self.cooldown_config)
+        await self.persist_config()
         if ping_role_ids and await self.send_fighter_ping_message(guild_id, ping_role_ids):
             config["fighter_roles_pinged_boss_key"] = boss_key
             config["fighter_role_pinged_boss_key"] = boss_key
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
         if self.boss_sticky_enabled(config):
             await self.upsert_boss_decision_message(guild_id, force_repost=True)
             sticky_note = ""
@@ -2163,7 +2242,7 @@ class BossGenerator(commands.Cog):
         force_repost: bool = False,
     ) -> None:
         config = self.cooldown_config.setdefault(str(guild_id), {})
-        if not self.boss_sticky_enabled(config):
+        if locked(config) or not self.boss_sticky_enabled(config):
             return
         if not (
             str(config.get("boss_decision") or "") in {"hit", "skip", "custom"}
@@ -2206,7 +2285,7 @@ class BossGenerator(commands.Cog):
             logger.warning("Could not send boss decision sticky for guild %s: %s", guild_id, exc)
             return
         config["decision_message_id"] = message.id
-        save_cooldown_config(self.cooldown_config)
+        await self.persist_config()
 
     async def clear_boss_decision_message(self, guild_id: int, *, preserve_disabled: bool = False) -> None:
         config = self.cooldown_config.setdefault(str(guild_id), {})
@@ -2234,13 +2313,13 @@ class BossGenerator(commands.Cog):
                 config.pop(key, None)
                 changed = True
         if changed:
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
 
     def should_refresh_boss_sticky_on_message(self, message: discord.Message) -> bool:
         if message.guild is None:
             return False
         config = self.cooldown_config.get(str(message.guild.id), {})
-        if not self.boss_sticky_enabled(config):
+        if locked(config) or not self.boss_sticky_enabled(config):
             return False
         if int(config.get("channel_id") or 0) != message.channel.id:
             return False
@@ -2274,6 +2353,8 @@ class BossGenerator(commands.Cog):
                 self.boss_sticky_refresh_tasks.pop(guild_id, None)
 
     def cog_unload(self) -> None:
+        if getattr(self, "_lock_task", None):
+            self._lock_task.cancel()
         for task in self.cooldown_tasks.values():
             task.cancel()
         self.cooldown_tasks.clear()
@@ -2356,6 +2437,9 @@ class BossGenerator(commands.Cog):
                 f"Fighter HIT alert: {fighter_status}\n\n"
                 f"• `/boss-decision-role` — roles allowed to use `{boss_hit}`, "
                 f"`{boss_skip}`, and sticky controls. Decision roles are not pinged.\n"
+                f"• Admins or decision roles: `{helper_command(helper_prefix, 'boss lock')}` / "
+                f"`{helper_command(helper_prefix, 'boss unlock')}` after status + blueprint (test servers only). "
+                "Grant View Channel, Read Message History, Send Messages and Manage Messages.\n"
                 "• `/boss-fighter-role` — optional persistent role ping after **HIT**. "
                 "Make each fighter role mentionable, or grant the bot **Mention "
                 "@everyone, @here, and All Roles** in the boss-alert channel."
@@ -2580,7 +2664,7 @@ class BossGenerator(commands.Cog):
         config.setdefault("last_result", "ready")
         # Remove the old persistent-message field from earlier versions.
         config.pop("message_id", None)
-        save_cooldown_config(self.cooldown_config)
+        await self.persist_config()
 
         logger.info(
             "Cooldown channel configured for guild %s: #%s (%s)",
@@ -2622,7 +2706,7 @@ class BossGenerator(commands.Cog):
         config = self.cooldown_config.setdefault(str(guild.id), {})
         if channel is None:
             config.pop("boss_report_channel_id", None)
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
             await interaction.response.send_message(
                 "✅ Daily guild-boss reports are now disabled. Current counters were preserved.",
                 ephemeral=True,
@@ -2652,7 +2736,7 @@ class BossGenerator(commands.Cog):
 
         self.ensure_boss_report_cycle(config)
         config["boss_report_channel_id"] = channel.id
-        save_cooldown_config(self.cooldown_config)
+        await self.persist_config()
         await interaction.response.send_message(
             f"✅ Daily guild-boss reports will be sent in {channel.mention} at the "
             "Pacific-midnight reset. Reports count confirmed defeats as HIT and "
@@ -2759,7 +2843,9 @@ class BossGenerator(commands.Cog):
             name=f"{self.ui_emoji('boss_appeared', '⚔️')} Boss command generator",
             value=(
                 f"Send `owo boss i` or `{owo_command(owo_prefix, 'boss i')}`, then open pages `1/3`, `2/3`, "
-                "and `3/3`."
+                "and `3/3`. Copy the Neon command with three current/max pairs after `-hp`. "
+                f"Show a status first to use `{helper_command(helper_prefix, 'boss lock')}` or "
+                f"`{helper_command(helper_prefix, 'boss unlock')}` (test servers; admin or decision role)."
             ),
             inline=False,
         )
@@ -2972,7 +3058,17 @@ class BossGenerator(commands.Cog):
         if self.http_session is None or self.http_session.closed:
             self.http_session = aiohttp.ClientSession()
         await self.restore_cooldowns()
+        self._lock_task = asyncio.create_task(self.maintain_locks())
         self.restore_guild_boss_watchers()
+        for gid, config in list(self.cooldown_config.items()):
+            if config.get("moderated_expiry") and config["moderated_expiry"] <= time.time():
+                await self.expire_unresolved(int(gid), config["moderated_expiry"])
+            elif locked(config) and moderation_enabled(int(gid)):
+                key = config["boss_lock"]
+                await self.sweep_cards(int(gid), key)
+                guild = self.bot.get_guild(int(gid))
+                if guild:
+                    await self.reconcile_cards(guild, config, key)
         await self.rollover_all_boss_reports()
         self.boss_report_task = asyncio.create_task(self.boss_report_loop())
         self.boss_hp_reconcile_task = asyncio.create_task(
@@ -3027,7 +3123,7 @@ class BossGenerator(commands.Cog):
                     logger.warning("Could not restore cooldown for guild %s: %s", guild_id, exc)
 
         if changed:
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
 
     @staticmethod
     def ensure_boss_report_cycle(
@@ -3316,7 +3412,7 @@ class BossGenerator(commands.Cog):
             config["boss_report_pending"] = remaining[-7:]
         else:
             config.pop("boss_report_pending", None)
-        save_cooldown_config(self.cooldown_config)
+        await self.persist_config()
 
     async def rollover_boss_report(
         self,
@@ -3328,7 +3424,7 @@ class BossGenerator(commands.Cog):
         previous = str(config.get("boss_report_cycle") or "")
         if not previous:
             self.ensure_boss_report_cycle(config, target)
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
             return
         if previous == target:
             if config.get("boss_report_channel_id"):
@@ -3364,7 +3460,7 @@ class BossGenerator(commands.Cog):
                     escaped,
                 )
         self.ensure_boss_report_cycle(config, target)
-        save_cooldown_config(self.cooldown_config)
+        await self.persist_config()
 
     async def rollover_all_boss_reports(self) -> None:
         target = current_boss_report_cycle()
@@ -3393,20 +3489,35 @@ class BossGenerator(commands.Cog):
         config = self.cooldown_config.setdefault(str(guild_id), {})
         key = f"boss_report_{outcome}"
         config[key] = int(config.get(key) or 0) + 1
-        save_cooldown_config(self.cooldown_config)
+        await self.persist_config()
 
-    async def detect_hp_from_raw(self, data: dict[str, Any]) -> tuple[str | None, float]:
+    async def persist_config(self):
+        # Coalesce callers until snapshot time. A later mutation must wait for
+        # its own snapshot. Cancellation of a listener cannot cancel a write.
+        async def write():
+            async with self._write_lock:
+                self._pending_write = None
+                snapshot = deepcopy(self.cooldown_config)
+                await asyncio.to_thread(save_cooldown_config, snapshot)
+
+        if not hasattr(self, "_write_lock"):
+            self._write_lock = asyncio.Lock()
+        if not getattr(self, "_pending_write", None):
+            self._pending_write = asyncio.create_task(write())
+        await asyncio.shield(self._pending_write)
+
+    async def detect_hp_from_raw(self, data: dict[str, Any]) -> tuple[tuple[str, int] | None, float]:
+        started = time.perf_counter()
         if self.http_session is None or self.http_session.closed:
             self.http_session = aiohttp.ClientSession()
-        for url in extract_media_urls(data):
+        for url in extract_media_urls(data)[:8]:
             try:
-                async with self.http_session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as response:
-                    if response.status != 200:
-                        continue
-                    body = await response.read()
-                hp, confidence = read_hp_from_image_bytes(body, self.hp_templates)
+                hp, confidence = await asyncio.wait_for(
+                    self.media.read(self.http_session, url, self.hp_templates, read_hp_pair), 12
+                )
                 if hp is not None:
-                    logger.info("HP image detected %s (confidence %.2f)", hp, confidence)
+                    logger.info("HP image detected (confidence %.2f) image_ms=%.1f",
+                                confidence, 1000 * (time.perf_counter() - started))
                     return hp, confidence
             except (aiohttp.ClientError, asyncio.TimeoutError):
                 continue
@@ -3434,7 +3545,7 @@ class BossGenerator(commands.Cog):
             if bound_expiry
             else BOSS_COMMAND_UNBOUND_MAX_AGE_SECONDS
         )
-        return -60 <= age <= max_age
+        return -60 <= age <= max_age and (not bound_expiry or bound_expiry > (now or time.time()))
 
     def should_refresh_generated_boss_command(
         self,
@@ -3565,12 +3676,15 @@ class BossGenerator(commands.Cog):
     ) -> None:
         """Create one reply per OwO status card, editing it as fresher logs appear."""
         config = self.cooldown_config.setdefault(str(guild_id), {})
+        if locked(config) or source_message_id in config.get("removed_cards", []):
+            return
         raw_replies = config.get("generated_boss_replies")
         replies = dict(raw_replies) if isinstance(raw_replies, dict) else {}
         key = str(source_message_id)
         entry = replies.get(key)
         entry = entry if isinstance(entry, dict) else {}
-        same_command = str(entry.get("command") or "") == command
+        content = format_blueprint(command, config.get("generated_boss_max_hp"), config.get("generated_boss_unknown"))
+        same_command = entry.get("content") == content
         reply_id = int(entry.get("reply_id") or 0)
         if same_command and reply_id and bool(entry.get("sticky_mirror_checked")):
             return
@@ -3585,7 +3699,6 @@ class BossGenerator(commands.Cog):
         if not callable(get_partial_message):
             return
 
-        content = f"`{command}`"
         if reply_id and not same_command:
             try:
                 await get_partial_message(reply_id).edit(content=content)
@@ -3636,6 +3749,7 @@ class BossGenerator(commands.Cog):
         replies[key] = {
             **entry,
             "reply_id": reply_id,
+            "content": content,
             "command": command,
             "updated_at": int(time.time()),
         }
@@ -3647,7 +3761,7 @@ class BossGenerator(commands.Cog):
                 )[-50:]
             )
         config["generated_boss_replies"] = replies
-        save_cooldown_config(self.cooldown_config)
+        await self.persist_config()
 
     async def refresh_generated_boss_command_from_logs(
         self,
@@ -3667,6 +3781,9 @@ class BossGenerator(commands.Cog):
             command = str(config.get("generated_boss_command") or "")
             expiry = extract_future_boss_expiry(data)
             bound_expiry = int(config.get("generated_boss_bound_expiry") or 0)
+            if not bound_expiry and expiry and (config.get("generated_boss_max_hp") or "/" in command):
+                # A new status alone cannot establish which unbound inventory provided these maxima.
+                return
             if bound_expiry and expiry and bound_expiry != expiry:
                 logger.info(
                     "Ignored boss HP card %s in guild %s: expiry %s does not match %s",
@@ -3696,12 +3813,14 @@ class BossGenerator(commands.Cog):
                 config["generated_boss_latest_status_channel_id"] = channel_id
                 changed = True
             if not bound_expiry and expiry:
+                if int(config.get("last_outcome_event_time") or 0) >= int(config.get("generated_boss_created_at") or 0):
+                    return
                 config["generated_boss_bound_expiry"] = expiry
                 bound_expiry = expiry
                 changed = True
 
             if changed:
-                save_cooldown_config(self.cooldown_config)
+                await self.persist_config()
             # Put the currently best command under the status card immediately.
             # A public log fetch may then upgrade this same reply in place.
             await self.upsert_generated_boss_reply(
@@ -3720,11 +3839,27 @@ class BossGenerator(commands.Cog):
             if (
                 freshest is not None
                 and freshest.timestamp_ms > previous_timestamp
+                and freshest.timestamp_ms >= config.get("generated_boss_capture_ms", 0)
+                and config.get("generated_boss_bound_expiry") == expiry
+                and config.get("generated_boss_command") == command
+                and (not config.get("active_boss_expires_at") or config["active_boss_expires_at"] == expiry)
+                and not any(m and h > m for h, m in zip(freshest.final_hp, config.get("generated_boss_max_hp") or []))
                 and self.battle_log_matches_boss_lifetime(freshest, expiry or bound_expiry)
             ):
-                command = replace_command_hp(command, freshest.final_hp)
+                try:
+                    _, limits = command_hp(command, config.get("generated_boss_max_hp"))
+                    if any(a and b and a != b for a, b in zip(limits, freshest.max_hp)):
+                        return
+                    limits = [a or b for a, b in zip(limits, freshest.max_hp)]
+                    # An old placeholder must not invalidate a newly verified lower maximum.
+                    command = replace_command_hp(command, freshest.final_hp)
+                    command = replace_command_hp(command, freshest.final_hp, limits)
+                except (TypeError, ValueError):
+                    return
+                config["generated_boss_max_hp"] = limits
                 config["generated_boss_command"] = command
                 config["generated_boss_hp"] = list(freshest.final_hp)
+                config["generated_boss_unknown"] = []
                 config["generated_boss_log_uuid"] = freshest.uuid
                 config["generated_boss_log_date_ms"] = freshest.timestamp_ms
                 changed = True
@@ -3736,7 +3871,15 @@ class BossGenerator(commands.Cog):
                 )
 
             if changed:
-                save_cooldown_config(self.cooldown_config)
+                await self.persist_config()
+                if locked(config):
+                    channel = self.bot.get_channel(channel_id)
+                    if channel and channel.guild.id == guild_id and str(channel_id) in config.get("lock_notices", {}):
+                        async with self._card_locks[channel_id % len(self._card_locks)]:
+                            if locked(config):
+                                await self.send_lock_notice(channel, config)
+                                await self.persist_config()
+                    return
                 await self.upsert_generated_boss_reply(
                     guild_id,
                     channel_id,
@@ -3753,6 +3896,9 @@ class BossGenerator(commands.Cog):
                 continue
             if not self.has_recent_generated_boss_command(guild_id):
                 continue
+            watcher = getattr(self, "guild_boss_watch_tasks", {}).get(guild_id)
+            if watcher and not watcher.done() and raw_config.get("active_boss_message_id") == raw_config.get("generated_boss_latest_status_message_id"):
+                continue
             config = raw_config if isinstance(raw_config, dict) else {}
             candidates = [
                 (
@@ -3765,7 +3911,7 @@ class BossGenerator(commands.Cog):
                 ),
             ]
             message_id, channel_id = max(candidates, key=lambda item: item[0])
-            if not message_id or not channel_id:
+            if not message_id or not channel_id or message_id in config.get("removed_cards", []):
                 continue
             data = await self.fetch_guild_boss_message(
                 guild_id,
@@ -3939,7 +4085,6 @@ class BossGenerator(commands.Cog):
         if watcher and watcher is not asyncio.current_task():
             watcher.cancel()
         if changed:
-            save_cooldown_config(self.cooldown_config)
             logger.info("Cleared guild %s stale active boss state: %s", guild_id, reason)
 
     async def refresh_tracked_guild_boss_status(self, guild_id: int) -> None:
@@ -3947,7 +4092,7 @@ class BossGenerator(commands.Cog):
         config = self.cooldown_config.get(str(guild_id), {})
         channel_id = int(config.get("active_boss_channel_id") or 0)
         message_id = int(config.get("active_boss_message_id") or 0)
-        if not channel_id or not message_id:
+        if not channel_id or not message_id or message_id in config.get("removed_cards", []):
             return
 
         now = int(time.time())
@@ -3965,6 +4110,7 @@ class BossGenerator(commands.Cog):
                 guild_id,
                 f"completed boss {expiry} was still marked active",
             )
+            await self.persist_config()
             return
 
         # The watcher, H command, slash command, and edit bursts can overlap. The
@@ -3985,15 +4131,17 @@ class BossGenerator(commands.Cog):
                 )
                 return
             config = self.cooldown_config.setdefault(str(guild_id), {})
+            if message_id in config.get("removed_cards", []) or int(config.get("active_boss_message_id") or 0) != message_id:
+                return
             if not config.get("active_boss_unverified"):
                 config["active_boss_unverified"] = True
-                save_cooldown_config(self.cooldown_config)
+                await self.persist_config()
             return
 
         if int((data.get("author") or {}).get("id", 0)) != OWO_BOT_ID:
             config = self.cooldown_config.setdefault(str(guild_id), {})
             config["active_boss_unverified"] = True
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
             return
 
         await self.track_latest_guild_boss_message(
@@ -4013,6 +4161,79 @@ class BossGenerator(commands.Cog):
                 boss_key=expiry,
             )
 
+    async def capture_inventory(self, guild_id, mid, data, session, title, description, page):
+        cid = session.channel_id
+        if page not in (1, 2, 3) or active_sessions.get(cid) is not session:
+            return
+        if session.owo_message_id not in (None, mid) or mid <= session.trigger_id:
+            return
+        if await self.observe_display(guild_id, cid, mid, data, session):
+            return
+        if locked(self.cooldown_config.get(str(guild_id), {})):
+            return
+        session.owo_message_id = mid
+        version = data.get("edited_timestamp") or data.get("timestamp")
+        stamp = datetime.fromisoformat(version.replace("Z", "+00:00")).timestamp() if version else time.time()
+        version_ms = int(stamp * 1000)
+        if version_ms < session.page_versions.get(page, 0):
+            return
+        session.page_versions[page] = version_ms
+        try:
+            async with asyncio.timeout(18):
+                async with self._guild_media[guild_id % len(self._guild_media)]:
+                    hp, confidence = await self.detect_hp_from_raw(data)
+                    if not hp or confidence < 0.65:
+                        # One bounded retry for transient errors. Never import an edited different page.
+                        retry = await self.fetch_guild_boss_message(guild_id, cid, mid)
+                        if (retry and str((retry.get("author") or {}).get("id")) == str(OWO_BOT_ID)
+                                and extract_boss_page_number(retry) == page and extract_boss_from_raw(retry)[0] == title
+                                and (retry.get("edited_timestamp") or retry.get("timestamp")) == version):
+                            hp, confidence = await self.detect_hp_from_raw(retry)
+        except asyncio.TimeoutError:
+            hp, confidence = None, 0.0
+        if active_sessions.get(cid) is session:
+            await process_boss_page(self, cid, mid, title, description, page, hp, confidence, version_ms)
+
+    async def observe_display(self, guild_id, cid, mid, data, session=None):
+        """Record only a verified active status or a requested inventory page."""
+        config = self.cooldown_config.get(str(guild_id), {})
+        key = status_key(data)
+        if key:
+            if not self.is_boss_tracking_enabled(guild_id):
+                # Servers without alerts can still opt into moderation. Do not
+                # start notifications or report jobs merely to index a card.
+                if mid < int(config.get("active_boss_message_id") or 0) or key < active_key(config):
+                    return False
+                if key == config.get("last_boss_key"):
+                    return False
+                config = self.cooldown_config.setdefault(str(guild_id), {})
+                if key != active_key(config):
+                    new_occurrence(config)
+                    config["active_boss_first_seen_at"] = int(time.time())
+                config.update(active_boss_message_id=mid, active_boss_channel_id=cid,
+                              active_boss_expires_at=key, last_result="active")
+                config.pop("active_boss_unverified", None)
+            kind = "status"
+        elif session and session.expiry and mid > session.trigger_id and inventory_title(data):
+            key = session.expiry
+            kind = "inventory"
+        else:
+            return False
+        if key != active_key(config) or mid in config.get("removed_cards", []):
+            return False
+        if remember(config, cid, mid, key, kind):
+            await self.persist_config()
+        if locked(config):
+            if kind == "inventory" and session:
+                page, title = inventory_title(data)
+                if config.get("blueprint_titles", {}).get(str(page)) != title:
+                    return False
+                if active_sessions.get(cid) is session:
+                    active_sessions.pop(cid, None)
+            await self.remove_display(guild_id, cid, mid, data)
+            return True
+        return False
+
     async def track_latest_guild_boss_message(self, guild_id: int, channel_id: int, message_id: int, data: dict[str, Any]) -> None:
         if not self.is_boss_tracking_enabled(guild_id) or not is_guild_boss_status(data):
             return
@@ -4026,17 +4247,26 @@ class BossGenerator(commands.Cog):
         old_id = int(config.get("active_boss_message_id") or 0)
         old_channel_id = int(config.get("active_boss_channel_id") or 0)
         if old_id and message_id < old_id:
+            if remember(config, channel_id, message_id, status_key(data), "status"):
+                await self.persist_config()
+            if locked(config) and status_key(data) == active_key(config):
+                await self.remove_display(guild_id, channel_id, message_id, data)
+            if message_id in active_boss_message_ids(config) and detect_boss_outcome(extract_all_text_from_raw(data)):
+                await self.maybe_handle_outcome(guild_id, message_id, data)
             return
 
         status_text = extract_all_text_from_raw(data)
         lifetime_match = re.search(r"\b(\d[\d,]*)[\s*`]*defeated\b(?! by)", status_text, re.I)
+        lifetime_changed = False
         if lifetime_match:
             lifetime = int(lifetime_match.group(1).replace(",", "") or 0)
             if lifetime > int(config.get("owo_lifetime_defeated") or 0):
                 config["owo_lifetime_defeated"] = lifetime
-                save_cooldown_config(self.cooldown_config)
+                lifetime_changed = True
         outcome = detect_boss_outcome(status_text)
         if outcome is not None:
+            if lifetime_changed:
+                await self.persist_config()
             # A completed status may be a newer replacement message. Let the
             # outcome handler apply the correct rule from OwO's timestamp: five
             # minutes after defeat, or immediate readiness after escape.
@@ -4087,6 +4317,10 @@ class BossGenerator(commands.Cog):
                 boss_key=expiry,
             )
             return
+        if previous_expiry and expiry and expiry < previous_expiry:
+            return
+        if config.get("boss_lock") and not status_key(data):
+            return
         is_new_boss = bool(expiry and expiry != previous_expiry)
         known_message_ids = [] if is_new_boss else active_boss_message_ids(config)
         if message_id not in known_message_ids:
@@ -4111,7 +4345,9 @@ class BossGenerator(commands.Cog):
             config["active_boss_expires_at"] = expiry
 
         # A newly active boss supersedes any stale ready/cooldown state.
+        prior_notices = config.get("lock_notices", {}) if is_new_boss else {}
         if is_new_boss:
+            new_occurrence(config)
             config["cooldown_end"] = 0
             config["last_result"] = "active"
             config["boss_decision"] = "pending"
@@ -4125,8 +4361,13 @@ class BossGenerator(commands.Cog):
             if old_task:
                 old_task.cancel()
 
-        if tracking_changed or is_new_boss:
-            save_cooldown_config(self.cooldown_config)
+        added = remember(config, channel_id, message_id, status_key(data), "status")
+        if tracking_changed or is_new_boss or added or lifetime_changed:
+            await self.persist_config()
+        if prior_notices:
+            await self.retire_notices(guild_id, prior_notices)
+        if expiry and config.get("active_boss_expires_at") != expiry:
+            return
         self.start_guild_boss_watcher(guild_id)
 
         if tracking_changed:
@@ -4138,6 +4379,8 @@ class BossGenerator(commands.Cog):
                 f"; escapes at {expiry}" if expiry else "",
             )
 
+        if locked(config) and status_key(data) == active_key(config):
+            await self.remove_display(guild_id, channel_id, message_id, data)
         notification_cog = self.bot.get_cog("BossNotifications")
         handle_active_boss = getattr(notification_cog, "handle_active_boss", None)
         if expiry and callable(handle_active_boss):
@@ -4156,14 +4399,15 @@ class BossGenerator(commands.Cog):
                     expiry,
                 )
 
-        if is_new_boss and int(config.get("announced_boss_expires_at") or 0) != expiry:
+        if (is_new_boss and active_key(config) == expiry and not locked(config)
+                and int(config.get("announced_boss_expires_at") or 0) != expiry):
             config["announced_boss_expires_at"] = expiry
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
             await self.send_new_boss_message(guild_id, expiry)
 
     def restore_guild_boss_watchers(self) -> None:
         for guild_key, config in self.cooldown_config.items():
-            if config.get("active_boss_channel_id") and config.get("active_boss_message_id"):
+            if self.is_boss_tracking_enabled(int(guild_key)) and config.get("active_boss_channel_id") and config.get("active_boss_message_id"):
                 self.start_guild_boss_watcher(int(guild_key))
 
     def start_guild_boss_watcher(self, guild_id: int) -> None:
@@ -4183,6 +4427,15 @@ class BossGenerator(commands.Cog):
                 message_id = int(config.get("active_boss_message_id") or 0)
                 if not channel_id or not message_id:
                     return
+                if message_id in config.get("removed_cards", []):
+                    remaining = int(config.get("active_boss_expires_at") or 0) - time.time()
+                    if remaining <= 0:
+                        expiry = int(config.get("active_boss_expires_at") or 0)
+                        if expiry:
+                            await self.finish_boss_escape(guild_id, message_id, expiry, boss_key=expiry)
+                        return
+                    await asyncio.sleep(min(remaining, 15))
+                    continue
                 data = await self.fetch_guild_boss_message(
                     guild_id,
                     channel_id,
@@ -4233,6 +4486,8 @@ class BossGenerator(commands.Cog):
                     config = self.cooldown_config.get(str(guild_id), {})
                     if not config.get("active_boss_message_id"):
                         return
+                    if self.has_recent_generated_boss_command(guild_id) and not self.get_boss_hp_refresh_lock(guild_id).locked():
+                        await self.refresh_generated_boss_command_from_logs(guild_id, channel_id, message_id, data)
 
                     # If OwO has not edited the card yet, the stored future expiry
                     # still gives us an authoritative escape time. Mark the guild
@@ -4263,6 +4518,7 @@ class BossGenerator(commands.Cog):
             # Human trigger: helper commands and configured OwO boss-inventory forms.
             if not message.author.bot:
                 if message.guild:
+                    started = time.perf_counter()
                     helper_prefix = await get_guild_helper_prefix(message.guild.id)
                     prefix_argument = parse_helper_command_argument(
                         message.content or "",
@@ -4272,6 +4528,11 @@ class BossGenerator(commands.Cog):
                     if prefix_argument is not None:
                         await self.handle_helper_prefix_message(message, prefix_argument)
                         return
+
+                    for action in ("lock", "unlock"):
+                        if matches_helper_command(message.content, helper_prefix, {"hboss" + action}):
+                            await self.lock_command(message, action == "unlock")
+                            return
 
                     decision = parse_boss_decision_command(
                         message.content or "",
@@ -4291,6 +4552,7 @@ class BossGenerator(commands.Cog):
 
                     if is_prefix_help_trigger(message.content, helper_prefix):
                         await self.send_prefix_help(message)
+                        logger.info("Help sent help_ms=%.1f", 1000 * (time.perf_counter() - started))
                         return
 
                     if is_prefix_setup_trigger(message.content, helper_prefix):
@@ -4312,17 +4574,26 @@ class BossGenerator(commands.Cog):
                         )
                         return
 
-                    owo_prefix = await get_guild_owo_prefix(message.guild.id)
-                    if is_boss_trigger(message.content, owo_prefix):
+                    if is_possible_owo_prefixed_command(message.content or "", BOSS_TRIGGER_SUFFIXES) and (
+                        is_boss_trigger(message.content, owo_prefix := await get_guild_owo_prefix(message.guild.id))
+                    ):
+                        if len(active_sessions) >= 256:
+                            for cid, pending in list(active_sessions.items()):
+                                if pending.expired:
+                                    active_sessions.pop(cid, None)
+                        if len(active_sessions) >= 4096 and message.channel.id not in active_sessions:
+                            await safe_reply(message, "Boss readers are busy. Retry shortly.", mention_author=False)
+                            return
                         active_sessions[message.channel.id] = BossSession(
                             user_id=message.author.id,
                             channel_id=message.channel.id,
                         )
+                        active_sessions[message.channel.id].trigger_id = getattr(message, "id", 0)
+                        active_sessions[message.channel.id].expiry = active_key(
+                            self.cooldown_config.get(str(message.guild.id), {})
+                        )
                         logger.info(
-                            "Boss reader armed by %s in #%s with OwO prefix %s",
-                            message.author,
-                            getattr(message.channel, "name", message.channel.id),
-                            owo_prefix,
+                            "Boss reader armed command_ms=%.1f", 1000 * (time.perf_counter() - started),
                         )
 
                     if self.should_refresh_boss_sticky_on_message(message):
@@ -4332,19 +4603,16 @@ class BossGenerator(commands.Cog):
             if message.author.id != OWO_BOT_ID or message.guild is None:
                 return
 
-            generator_needed = message.channel.id in active_sessions
+            event_gid, event_mid = message.guild.id, message.id
+            session = active_sessions.get(message.channel.id)
+            generator_needed = bool(session and not session.expired and session.owo_message_id in (None, message.id))
             cooldown_gateway_needed = self.should_inspect_guild_boss_gateway(
                 message.guild.id
             )
             command_refresh_available = self.has_recent_generated_boss_command(
                 message.guild.id
             )
-            if (
-                not generator_needed
-                and not cooldown_gateway_needed
-                and not command_refresh_available
-            ):
-                return
+            # Index active cards even on servers without an alert channel.
 
             # Message-create events already contain Components V2. Build raw-like
             # data locally rather than GETting every OwO response from Discord.
@@ -4356,6 +4624,8 @@ class BossGenerator(commands.Cog):
                     message.guild.id, message.channel.id, message.id, data
                 )
 
+            if guild_boss_status and not cooldown_gateway_needed:
+                await self.observe_display(message.guild.id, message.channel.id, message.id, data)
             if command_refresh_available and guild_boss_status:
                 await self.refresh_generated_boss_command_from_logs(
                     message.guild.id,
@@ -4364,7 +4634,9 @@ class BossGenerator(commands.Cog):
                     data,
                 )
 
-            if generator_needed:
+            if generator_needed and not guild_boss_status:
+                if message.id <= session.trigger_id:
+                    return
                 boss_title, description = extract_boss_from_raw(data)
                 page_number = extract_boss_page_number(data)
 
@@ -4372,8 +4644,10 @@ class BossGenerator(commands.Cog):
                 # on Message. Fall back to one REST fetch only for an explicitly
                 # armed three-page generator session, never for general grinding.
                 if not boss_title or page_number is None:
-                    fetched = await fetch_raw_message(
-                        self.bot, message.channel.id, message.id
+                    if not boss_title and not page_number and (data.get("content") or data.get("embeds") or data.get("components")):
+                        return
+                    fetched = await self.fetch_guild_boss_message(
+                        message.guild.id, message.channel.id, message.id
                     )
                     if fetched:
                         data = fetched
@@ -4381,17 +4655,7 @@ class BossGenerator(commands.Cog):
                         page_number = extract_boss_page_number(data)
 
                 if boss_title:
-                    detected_hp, hp_confidence = await self.detect_hp_from_raw(data)
-                    await process_boss_page(
-                        self,
-                        message.channel.id,
-                        message.id,
-                        boss_title,
-                        description,
-                        page_number,
-                        detected_hp,
-                        hp_confidence,
-                    )
+                    await self.capture_inventory(event_gid, event_mid, data, session, boss_title, description, page_number)
 
         except Exception as exc:
             logger.exception("Unhandled error in on_message: %s", exc)
@@ -4403,7 +4667,14 @@ class BossGenerator(commands.Cog):
                 return
 
             partial_data = dict(payload.data)
-            generator_needed = payload.channel_id in active_sessions
+            event_gid, event_mid = payload.guild_id, payload.message_id
+            cached = getattr(payload, "cached_message", None)
+            if cached and cached.author.id != OWO_BOT_ID:
+                return
+            session = active_sessions.get(payload.channel_id)
+            generator_needed = bool(session and not session.expired and session.owo_message_id in (None, payload.message_id))
+            if int((partial_data.get("author") or {}).get("id") or 0) not in (0, OWO_BOT_ID):
+                return
             cooldown_gateway_needed = self.should_inspect_guild_boss_gateway(
                 payload.guild_id
             )
@@ -4415,7 +4686,7 @@ class BossGenerator(commands.Cog):
             if (
                 not generator_needed
                 and not cooldown_gateway_needed
-                and not command_refresh_needed
+                and not command_refresh_needed and not status_key(partial_data)
             ):
                 return
 
@@ -4443,7 +4714,10 @@ class BossGenerator(commands.Cog):
                     is not None
                 )
             )
-            if complete_gateway_payload and not generator_needed:
+            if complete_gateway_payload or (
+                generator_needed and author_id == OWO_BOT_ID and extract_boss_page_number(data)
+                and extract_boss_from_raw(data)[0] and extract_media_urls(data)
+            ):
                 self.remember_guild_boss_message(
                     payload.channel_id,
                     payload.message_id,
@@ -4453,6 +4727,10 @@ class BossGenerator(commands.Cog):
                     ),
                 )
             elif known_active or generator_needed or command_refresh_needed:
+                if (not known_active and not command_refresh_needed and session and not session.owo_message_id
+                        and not extract_boss_page_number(data) and not extract_boss_from_raw(data)[0]
+                        and not extract_media_urls(data)):
+                    return
                 fetched = await self.fetch_guild_boss_message(
                     payload.guild_id,
                     payload.channel_id,
@@ -4478,6 +4756,8 @@ class BossGenerator(commands.Cog):
                         data,
                     )
 
+            if not cooldown_gateway_needed and is_guild_boss_status(data):
+                await self.observe_display(payload.guild_id, payload.channel_id, payload.message_id, data)
             if (
                 command_refresh_needed
                 and int((data.get("author") or {}).get("id", 0) or 0) == OWO_BOT_ID
@@ -4493,24 +4773,14 @@ class BossGenerator(commands.Cog):
             # Page navigation edits are intentionally fetched because the user has
             # explicitly armed a short generator session. This is a tiny, bounded
             # request count and is unrelated to server-wide grinding traffic.
-            if generator_needed:
+            if generator_needed and payload.message_id > session.trigger_id and not is_guild_boss_status(data):
                 if int((data.get("author") or {}).get("id", 0)) != OWO_BOT_ID:
                     return
 
                 boss_title, description = extract_boss_from_raw(data)
                 if boss_title:
                     page_number = extract_boss_page_number(data)
-                    detected_hp, hp_confidence = await self.detect_hp_from_raw(data)
-                    await process_boss_page(
-                        self,
-                        payload.channel_id,
-                        payload.message_id,
-                        boss_title,
-                        description,
-                        page_number,
-                        detected_hp,
-                        hp_confidence,
-                    )
+                    await self.capture_inventory(event_gid, event_mid, data, session, boss_title, description, page_number)
 
         except Exception as exc:
             logger.exception("Unhandled error in on_raw_message_edit: %s", exc)
@@ -4518,6 +4788,8 @@ class BossGenerator(commands.Cog):
     # ── Generator result ───────────────────────────────────────
 
     async def finish_generator(self, channel: discord.abc.Messageable, session: BossSession) -> None:
+        if active_sessions.get(session.channel_id) is not session:
+            return
         active_sessions.pop(session.channel_id, None)
 
         blocks: list[str] = []
@@ -4546,27 +4818,72 @@ class BossGenerator(commands.Cog):
         try:
             # Both bosses and HP values are always emitted in OwO's 1/3 → 2/3 → 3/3 order.
             boss_results = [parse_boss(block) for block in blocks]
-            hp_values = [session.hp_by_page.get(page, DEFAULT_HP) for page in (1, 2, 3)]
-            command, warnings = build_command(boss_results, hp_values)
+            hp_values = [session.hp_by_page.get(page) for page in (1, 2, 3)]
         except Exception as exc:
             await channel.send(f"❌ I could not build the boss command: `{exc}`")
             return
 
         # Send the command as normal message content rather than inside an embed.
         # Inline code in a regular message is much easier to copy on Discord mobile.
-        await channel.send(f"`{command}`")
+        maxima = [session.max_by_page.get(i) for i in (1, 2, 3)]
+        unknown = [i for i in (1, 2, 3) if i not in session.hp_by_page]
         guild_id = int(getattr(getattr(channel, "guild", None), "id", 0) or 0)
         if guild_id:
             config = self.cooldown_config.setdefault(str(guild_id), {})
+            active = int(config.get("active_boss_expires_at") or 0)
+            if session.expiry and (active != session.expiry or active <= time.time()):
+                return
+            same = bool(session.expiry and active == session.expiry == config.get("generated_boss_bound_expiry"))
+            captured_ms = max(session.started_ms, *session.hp_versions.values()) if session.hp_versions else session.started_ms
+            if same and config.get("generated_boss_capture_ms", 0) > session.started_ms:
+                return
+            if same and config.get("blueprint_titles") and config.get("blueprint_verified_expiry") == active:
+                if session.titles != config["blueprint_titles"]:
+                    await channel.send("Boss pages changed. Show a fresh OwO boss status and try again.")
+                    return
+            if same:
+                previous = config.get("generated_boss_max_hp") or [None] * 3
+                if any(old and new and old != new for old, new in zip(previous, maxima)):
+                    await channel.send("Conflicting maximum HP. Show a fresh boss status and retry all three pages.")
+                    return
+                maxima = [previous[i] or maxima[i] for i in range(3)]
+                for i in (1, 2, 3):
+                    newer_log = config.get("generated_boss_log_date_ms", 0) >= max(
+                        session.started_ms, session.hp_versions.get(i, 0)
+                    )
+                    if newer_log and config.get("generated_boss_hp") and i not in config.get("generated_boss_unknown", []):
+                        hp_values[i-1] = str(config["generated_boss_hp"][i-1])
+                        if i in unknown:
+                            unknown.remove(i)
+            if locked(config):
+                return
+        if unknown or not all(maxima):
+            await channel.send(HP_RETRY)
+            return
+        try:
+            command, warnings = build_command(boss_results, hp_values, maxima)
+        except (ValueError, TypeError):
+            await channel.send(HP_RETRY)
+            return
+        if guild_id:
+            if session.expiry and session.expiry == active_key(config) and len(session.titles) == 3:
+                config["blueprint_verified_expiry"] = session.expiry
+                config["blueprint_titles"] = session.titles
+            else:
+                config.pop("blueprint_verified_expiry", None)
+            config["generated_boss_capture_ms"] = captured_ms
+            config["generated_boss_max_hp"] = maxima
+            config["generated_boss_unknown"] = unknown
             config["generated_boss_command"] = command
             config["generated_boss_hp"] = [int(value) for value in hp_values]
             config["generated_boss_created_at"] = int(time.time())
-            config["generated_boss_log_date_ms"] = 0
-            config.pop("generated_boss_log_uuid", None)
-            config["generated_boss_replies"] = {}
+            if not same:
+                config["generated_boss_log_date_ms"] = 0
+                config.pop("generated_boss_log_uuid", None)
+                config["generated_boss_replies"] = {}
             active_expiry = int(config.get("active_boss_expires_at") or 0)
             if (
-                active_expiry > int(time.time())
+                session.expiry == active_expiry and active_expiry > int(time.time())
                 and str(config.get("last_result") or "active") == "active"
             ):
                 config["generated_boss_bound_expiry"] = active_expiry
@@ -4579,12 +4896,19 @@ class BossGenerator(commands.Cog):
                 config.pop("generated_boss_bound_expiry", None)
                 config.pop("generated_boss_latest_status_message_id", None)
                 config.pop("generated_boss_latest_status_channel_id", None)
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
+        if guild_id and (locked(config) or (session.expiry and session.expiry != active_key(config))):
+            return
+        sent = await channel.send(format_blueprint(command, maxima, unknown), allowed_mentions=discord.AllowedMentions.none())
+        if guild_id and session.expiry and session.owo_message_id and getattr(sent, "id", None):
+            if locked(config) or session.owo_message_id in config.get("removed_cards", []):
+                await sent.delete()
+                return
+            if str(session.owo_message_id) in config.get("boss_cards", {}):
+                config.setdefault("inventory_replies", {})[str(session.owo_message_id)] = sent.id
+                await self.persist_config()
         if warnings:
-            await channel.send(
-                "⚠️ **Parser note**\n"
-                + "\n".join(f"• {warning}" for warning in warnings[:4])
-            )
+            logger.warning("Boss parser flagged %d fields", len(warnings))
         logger.info(
             "Generated boss command for user %s in channel %s with HP %s",
             session.user_id,
@@ -4599,7 +4923,7 @@ class BossGenerator(commands.Cog):
         return bool(config.get("channel_id"))
 
     def is_boss_tracking_enabled(self, guild_id: int) -> bool:
-        if self.is_cooldown_configured(guild_id):
+        if self.is_cooldown_configured(guild_id) or locked(self.cooldown_config.get(str(guild_id), {})):
             return True
         get_cog = getattr(self.bot, "get_cog", None)
         notification_cog = get_cog("BossNotifications") if callable(get_cog) else None
@@ -4661,6 +4985,7 @@ class BossGenerator(commands.Cog):
                 source_message_id,
                 event_time,
                 boss_key=boss_key,
+                **({"verified": True} if config.get("moderated_expiry") == boss_key else {}),
             )
         else:
             await self.start_defeat_cooldown(
@@ -4731,6 +5056,7 @@ class BossGenerator(commands.Cog):
             self.processed_outcome_messages.clear()
             self.processed_outcome_messages.add(message_key)
 
+        new_occurrence(config)
         config["last_result"] = outcome
         config["last_detected_at"] = now
         config["last_outcome_event_time"] = event_time
@@ -4764,6 +5090,7 @@ class BossGenerator(commands.Cog):
         await asyncio.sleep(OUTCOME_SETTLE_SECONDS)
         async with self.get_guild_boss_outcome_lock(guild_id):
             effective_boss_key = int(boss_key or 0) or event_time
+            prior_notices = self.cooldown_config.get(str(guild_id), {}).get("lock_notices", {})
             claimed = self.claim_boss_outcome(
                 guild_id,
                 source_message_id,
@@ -4777,13 +5104,15 @@ class BossGenerator(commands.Cog):
             config, now = claimed
             cooldown_end = event_time + BOSS_COOLDOWN_SECONDS
             config["cooldown_end"] = cooldown_end
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
+            if prior_notices:
+                await self.retire_notices(guild_id, prior_notices)
 
             # Ignore an old result whose five-minute defeat cooldown already ended.
             if cooldown_end <= now:
                 config["cooldown_end"] = 0
                 config["last_result"] = "ready"
-                save_cooldown_config(self.cooldown_config)
+                await self.persist_config()
                 logger.info("Ignored old defeated result from %s", event_time)
                 return
 
@@ -4816,6 +5145,19 @@ class BossGenerator(commands.Cog):
             await self.send_cooldown_started_message(guild_id)
             self.schedule_ready_update(guild_id, cooldown_end)
 
+    async def expire_unresolved(self, guild_id, key):
+        async with self.get_guild_boss_outcome_lock(guild_id):
+            config = self.cooldown_config.get(str(guild_id), {})
+            if not key or key != config.get("active_boss_expires_at") or key > time.time():
+                return
+            notices = config.get("lock_notices", {})
+            new_occurrence(config)
+            self.clear_active_boss_tracking(guild_id, "no verified outcome after moderation")
+            config.update(last_result="unresolved", last_boss_key=key, cooldown_end=0)
+            await self.persist_config()
+            await self.retire_rule(guild_id, config)
+            await self.retire_notices(guild_id, notices)
+
     async def finish_boss_escape(
         self,
         guild_id: int,
@@ -4823,13 +5165,19 @@ class BossGenerator(commands.Cog):
         event_time: int,
         *,
         boss_key: int | None = None,
+        verified: bool = False,
     ) -> None:
         """Mark the guild ready immediately because escapes have no cooldown."""
+        config = self.cooldown_config.get(str(guild_id), {})
+        if boss_key and config.get("moderated_expiry") == boss_key and not verified:
+            await self.expire_unresolved(guild_id, boss_key)
+            return
         # Wait briefly for OwO's edit burst to settle, then let exactly one task
         # claim and announce this boss outcome.
         await asyncio.sleep(OUTCOME_SETTLE_SECONDS)
         async with self.get_guild_boss_outcome_lock(guild_id):
             effective_boss_key = int(boss_key or 0) or event_time
+            prior_notices = self.cooldown_config.get(str(guild_id), {}).get("lock_notices", {})
             claimed = self.claim_boss_outcome(
                 guild_id,
                 source_message_id,
@@ -4847,8 +5195,10 @@ class BossGenerator(commands.Cog):
             if old_task:
                 old_task.cancel()
 
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
 
+            if prior_notices:
+                await self.retire_notices(guild_id, prior_notices)
             # Do not publish a fresh alert for a very old escaped card encountered
             # during history restoration or after a long offline period.
             if now - event_time > BOSS_COOLDOWN_SECONDS:
@@ -4900,7 +5250,7 @@ class BossGenerator(commands.Cog):
 
             config["cooldown_end"] = 0
             config["last_result"] = "ready"
-            save_cooldown_config(self.cooldown_config)
+            await self.persist_config()
             await self.send_ready_message(guild_id)
         except asyncio.CancelledError:
             return
@@ -4971,6 +5321,9 @@ class BossGenerator(commands.Cog):
                 color=0x5865F2,
             )
 
+        if result == "unresolved":
+            return discord.Embed(title="Boss outcome unverified",
+                                 description="The timer ended without a confirmed result. Check `owo boss`.")
         if result == "escaped":
             return discord.Embed(
                 title=f"{self.ui_emoji('boss_escaped', '✅')} No Active Guild Boss",

@@ -51,7 +51,7 @@ class StickyMirrorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_off_channel_status_gets_one_independent_sticky_copy(self) -> None:
         cog, channel, partial = self.make_cog()
-        command = "neon b myself vs bosses -hp 100000 100000 100000 -m"
+        command = "neon b myself vs bosses -hp 100000/120000 100000/130000 100000/140000 -m"
         with patch("cogs.boss_generator.save_cooldown_config"):
             await cog.upsert_generated_boss_reply(1, 20, 800, command)
             await cog.upsert_generated_boss_reply(1, 20, 800, command)
@@ -63,7 +63,7 @@ class StickyMirrorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(entry["sticky_mirror_checked"])
         self.assertEqual(entry["sticky_mirror_id"], 901)
 
-        exact = command.replace("100000 100000 100000", "90000 80000 70000")
+        exact = command.replace("100000/120000 100000/130000 100000/140000", "90000/120000 80000/130000 70000/140000")
         with patch("cogs.boss_generator.save_cooldown_config"):
             await cog.upsert_generated_boss_reply(1, 20, 800, exact)
         partial.edit.assert_awaited_once_with(content=f"`{exact}`")

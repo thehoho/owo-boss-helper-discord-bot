@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import re
 import sqlite3
+import time
+from contextlib import closing
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -41,7 +43,7 @@ def get_guild_owo_prefix_sync(guild_id: int | None) -> str:
     if not guild_id or not DATABASE_FILE.exists():
         return OWO_PREFIX_DEFAULT
     try:
-        with _connect() as connection:
+        with closing(_connect()) as connection:
             row = connection.execute(
                 "SELECT owo_prefix FROM team_guild_config WHERE guild_id = ?",
                 (int(guild_id),),
@@ -52,8 +54,39 @@ def get_guild_owo_prefix_sync(guild_id: int | None) -> str:
     return prefix or OWO_PREFIX_DEFAULT
 
 
+_cache = {}
+_pending = {}
+
+
+def invalidate_owo_prefix(guild_id: int) -> None:
+    key = (DATABASE_FILE, guild_id)
+    _cache.pop(key, None)
+    _pending.pop(key, None)
+
+
 async def get_guild_owo_prefix(guild_id: int | None) -> str:
-    return await asyncio.to_thread(get_guild_owo_prefix_sync, guild_id)
+    if not guild_id:
+        return OWO_PREFIX_DEFAULT
+    key = (DATABASE_FILE, guild_id)
+    cached = _cache.get(key)
+    if cached and cached[0] > time.monotonic():
+        return cached[1]
+
+    async def read():
+        try:
+            value = await asyncio.to_thread(get_guild_owo_prefix_sync, guild_id)
+            if _pending.get(key) is asyncio.current_task():
+                if len(_cache) >= 4096:
+                    _cache.pop(next(iter(_cache)))
+                _cache[key] = (time.monotonic() + 60, value)
+            return value
+        finally:
+            if _pending.get(key) is asyncio.current_task():
+                _pending.pop(key, None)
+
+    if key not in _pending:
+        _pending[key] = asyncio.create_task(read())
+    return await asyncio.shield(_pending[key])
 
 
 def normalize_owo_message_command(content: str) -> str:

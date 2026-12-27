@@ -12,11 +12,23 @@ The default helper prefix is `h`. A server manager can change it with `/helper-p
 
 ## Features
 
+### Temporary boss lock
+
+Disabled by default. For isolated tests only, set `BOSS_LOCK_GUILDS` to an explicit comma-separated guild ID allowlist. Separately allowlist those guilds in `BOSS_AUTOMOD_GUILDS` to test Discord AutoMod (requires Manage Server and a free keyword slot). Do not enable either in production before controlled testing.
+
+AutoMod blocks only the whole display command: `owo boss`, `owo boss i` and the configured OwO prefix equivalents, with optional spacing and case variations. It excludes ticket commands, battles and discussion. Discord exemptions apply. The helper tracks its own temporary rule and retries cleanup on unlock, outcome, expiry and startup. Discord has no rule timer: if the bot is offline or loses permissions a moderator may need to remove its leftover rule manually. Check AutoMod after testing.
+
+1. Show an active `owo boss` status with an escape timestamp. Then request `owo boss i` or the configured OwO equivalent and open all three pages. An old or unbound command cannot authorize a lock.
+2. Use `h boss lock` with this server's Helper prefix. Only Administrators and members of a role ID saved by `/boss-decision-role` qualify. Manage Server alone does not qualify.
+3. Give the bot View Channel, Read Message History, Send Messages (Send Messages in Threads where applicable) and Manage Messages. It rechecks up to 256 indexed displays. Once per encounter, it also checks up to 32 accessible channels/active threads, 25 recent messages each, within the last hour, with up to 64 additional candidates. Inventory recovery requires a same-encounter status, a recent request and a matching page title. Coverage is not guaranteed.
+4. The bot re-fetches the exact card before removal. Discord cannot atomically compare and delete. Repeated requests share a notice for 30 seconds. The helper cannot prevent fights, restore deleted cards or see their future edits. Tracking can use delivered snapshots, new cards, results and mail. With no confirmed outcome after moderation, expiry releases the lock as unresolved without adding an escape.
+5. Use `h boss unlock` for an emergency override. New cards remain visible. A verified defeat, escape, expiry, or new occurrence releases the lock. Restarting does not extend it. Hit/Skip does not unlock it.
+
 ### Boss command generator
 
 - Automatically reacts to `owo boss i` and `w boss i`.
 - Reads all three boss pages in OwO's visible `1/3 → 2/3 → 3/3` order.
-- Extracts current HP from each individual boss image using bundled digit templates.
+- Includes three ordered `current/max` pairs inside the single copyable command, e.g. `-hp 300000/300000 125000/300000 0/300000 -m`. Only inventory evidence or explicit log maxima qualify, never the starting remaining HP. Reopen all pages if asked to retry.
 - Generates the finished Neon battle command as normal inline-code text for easier mobile copying.
 - Handles two or more touching HP digits, including three-digit groups such as `444` and `744`, and validates suspicious readings.
 - Uses current Bleeding Gaze blueprint ordering with Weapon Cost last.
