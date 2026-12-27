@@ -903,6 +903,7 @@ def parse_dex_query_options(query: str) -> tuple[str, int, bool]:
 class NeonWeaponStore:
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._initialized = False
         self.lock = asyncio.Lock()
 
     def _connect(self) -> ClosingConnection:
@@ -918,8 +919,12 @@ class NeonWeaponStore:
         return connection
 
     async def initialize(self) -> None:
+        if self._initialized:
+            return
         async with self.lock:
-            await asyncio.to_thread(self._initialize_sync)
+            if not self._initialized:
+                await asyncio.to_thread(self._initialize_sync)
+                self._initialized = True
 
     def _initialize_sync(self) -> None:
         with self._connect() as connection:
@@ -1589,6 +1594,11 @@ class NeonWeapons(commands.Cog):
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         if payload.guild_id is None:
             return
+        # discord.py also dispatches on_message_edit for cached messages.
+        # Let that handler see the merged card, including unchanged fields.
+        cached = getattr(payload, "cached_message", None)
+        if cached and is_neon_author(cached.author):
+            return
         data = dict(payload.data or {})
         raw_text = extract_raw_text(data)
         author = data.get("author") or {}
@@ -1630,6 +1640,10 @@ class NeonWeapons(commands.Cog):
         blueprint = parse_blueprint(text) if page is None and report is None else None
 
         if page is None and report is None and blueprint is None:
+            # A simulation is not a weapon scan. Keep the REST fallback for
+            # incomplete cards and pending weapon confirmations.
+            if ("boss hp used:" in text.casefold() or "your own teams vs. boss team" in text.casefold()):
+                return
             raw = await fetch_raw_message(self.bot, message.channel.id, message.id)
             if raw:
                 return await self.handle_neon_raw(

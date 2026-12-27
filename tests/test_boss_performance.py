@@ -30,9 +30,13 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
             async def __aexit__(self, *args):
                 pass
 
-            async def read(self):
+            @property
+            def content(self):
+                return self
+
+            async def iter_chunked(self, size):
                 await asyncio.sleep(0)
-                return self.body
+                yield self.body
 
         response = Response()
         session = SimpleNamespace(get=Mock(return_value=response))
@@ -49,6 +53,15 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await read(), ("0", 1))
         self.assertEqual(recognize.call_count, 2)
         self.assertFalse(media.jobs)
+
+    async def test_simulation_does_not_fetch_or_reinitialize(self):
+        from cogs.neon_weapons import NeonWeapons
+        cog = NeonWeapons(SimpleNamespace())
+        message = SimpleNamespace(content="Your own teams vs. Boss Team", embeds=[], components=[])
+        with patch.object(cog.store, "_initialize_sync") as initialize, patch("cogs.neon_weapons.fetch_raw_message") as fetch:
+            await asyncio.gather(*(cog.handle_neon_message(message) for _ in range(8)))
+            initialize.assert_called_once()
+            fetch.assert_not_called()
 
     async def test_writes_coalesce_and_snapshot(self):
         cog = bg.BossGenerator.__new__(bg.BossGenerator)

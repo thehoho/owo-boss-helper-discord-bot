@@ -1,6 +1,7 @@
 """Offline replay: python scripts/benchmark_boss.py. No Discord or production data."""
 import asyncio
 import gc
+import os
 import math
 from pathlib import Path
 import sqlite3
@@ -10,7 +11,7 @@ import tempfile
 import time
 from types import SimpleNamespace as NS
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get("BOSS_REPLAY_ROOT", Path(__file__).resolve().parents[1])).resolve()
 sys.path.insert(0, str(ROOT))
 from cogs import boss_generator as bg, helper_prefix as helper, owo_prefix as owo
 
@@ -60,6 +61,13 @@ async def replay(size, directory):
         async def __aexit__(self, *args):
             pass
 
+        @property
+        def content(self):
+            return self
+
+        async def iter_chunked(self, size):
+            yield await self.read()
+
         async def read(self):
             start = clock()
             await asyncio.sleep(.005)
@@ -67,6 +75,13 @@ async def replay(size, directory):
             return images[self.index]
 
     cog.http_session = Download()
+    # Cold OCR measured separately from interleaved queue/network/cache timings.
+    cold = []
+    for body in images * 3:
+        start = clock()
+        assert bg.read_hp_from_image_bytes(body, cog.hp_templates)[0]
+        cold.append(clock() - start)
+    samples["ocr_uncached"] = cold
 
     async def command(g, started):
         msg = NS(guild=NS(id=g), channel=NS(id=g), author=NS(bot=False, id=g),
@@ -108,6 +123,15 @@ async def replay(size, directory):
         samples["save"].append(clock() - then)
     await asyncio.sleep(.01)
     timer.cancel()
+    if sys.platform == "win32":
+        import ctypes
+        class Counters(ctypes.Structure):
+            _fields_ = [("size", ctypes.c_uint32), ("faults", ctypes.c_uint32),
+                        ("peak", ctypes.c_size_t), ("rss", ctypes.c_size_t),
+                        ("padding", ctypes.c_size_t * 6)]
+        stats = Counters()
+        if ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(-1), ctypes.byref(stats), ctypes.sizeof(stats)):
+            print("RSS/peak MiB", round(stats.rss / 2**20, 1), round(stats.peak / 2**20, 1))
     owo._connect = connect
     gc.collect()  # legacy connections are not closed explicitly on the baseline
     print(size, "guilds", "seconds", round(clock()-start, 3), "cpu", round(time.process_time()-cpu, 3),
@@ -118,7 +142,7 @@ async def replay(size, directory):
 
 
 async def main():
-    with tempfile.TemporaryDirectory() as name:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as name:
         for size in (320, 1000):
             await replay(size, Path(name))
 

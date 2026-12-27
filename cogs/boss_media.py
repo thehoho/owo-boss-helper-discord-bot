@@ -37,8 +37,12 @@ class BossMedia:
                         return None
                     if getattr(response, "content_length", None) and response.content_length > 8_388_608:
                         return None
-                    body = await response.read()
-                    return body if len(body) <= 8_388_608 else None
+                    body = bytearray()
+                    async for chunk in response.content.iter_chunked(65536):
+                        body.extend(chunk)
+                        if len(body) > 8_388_608:
+                            return None
+                    return bytes(body)
 
         body = await self.once(("url", url), download)
         if not body:
