@@ -17,6 +17,12 @@ Run `/setup-guide` in a server with the bot. The default text prefix is `h`; ser
 | Track my own XP and boss rewards | `/grinding-report` (optional) |
 | Set up weapon dexing with Neon | `hw` |
 
+## Boss cards and blueprints
+
+Show a fresh `owo boss` status, then open all three `owo boss i` pages. The helper shows current/max HP in page order above the copyable numeric Neon command. A `?` means the value could not be verified.
+
+Administrators and members of a configured `/boss-decision-role` can use `h boss lock` and `h boss unlock` with the server's Helper prefix. The lock is off by default. It removes verified displays of this encounter where permissions allow, not OwO commands or battles. See [setup and limitations](docs/REFERENCE.md#temporary-boss-lock).
+
 ## Documentation
 
 - [Full reference](docs/REFERENCE.md) — commands, permissions, setup, storage, and contributor details.

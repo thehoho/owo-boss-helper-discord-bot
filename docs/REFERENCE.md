@@ -12,11 +12,20 @@ The default helper prefix is `h`. A server manager can change it with `/helper-p
 
 ## Features
 
+### Temporary boss lock
+
+1. Show an active `owo boss` status with an escape timestamp. Then request `owo boss i` or the configured OwO equivalent and open all three pages. An old or unbound command cannot authorize a lock.
+2. Use `h boss lock` with this server's Helper prefix. Only Administrators and members of a role ID saved by `/boss-decision-role` qualify. Manage Server alone does not qualify.
+3. Give the bot View Channel, Read Message History, Send Messages (Send Messages in Threads where applicable) and Manage Messages. It checks the current guild and each channel independently. It rechecks up to 64 indexed cards, including inventory pages captured for this encounter. It does not search arbitrary history or promise coverage of unseen cards.
+4. The bot removes matching OwO displays when they arrive and posts a copyable lock notice with the original expiry and blueprint. Repeated requests in the same channel share a notice for 30 seconds. It cannot intercept requests, prevent fights, restore deleted cards or see future edits to deleted messages. The tracker can still process received snapshots, new cards, results and mail; without an observed outcome, the expiry is the fallback.
+5. Use `h boss unlock` for an emergency override. New cards remain visible. A verified defeat, escape, expiry, or new occurrence releases the lock. Restarting does not extend it. Hit/Skip does not unlock it.
+
 ### Boss command generator
 
 - Automatically reacts to `owo boss i` and `w boss i`.
 - Reads all three boss pages in OwO's visible `1/3 → 2/3 → 3/3` order.
-- Extracts current HP from each individual boss image using bundled digit templates.
+- Extracts current and original maximum HP from each image. A `?` is unknown. When current HP cannot be read, the existing 100,000 command fallback is explicitly labeled as a placeholder; it is never used to infer a maximum.
+- HP pairs appear above the numeric Neon command so players can copy it independently.
 - Generates the finished Neon battle command as normal inline-code text for easier mobile copying.
 - Handles two or more touching HP digits, including three-digit groups such as `444` and `744`, and validates suspicious readings.
 - Uses current Bleeding Gaze blueprint ordering with Weapon Cost last.

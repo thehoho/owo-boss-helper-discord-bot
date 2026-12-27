@@ -1,3 +1,10 @@
+## v0.16.31-beta - Boss responsiveness, temporary locks and HP pairs
+
+- Move HP recognition and serialized atomic config writes off the event loop, reuse recognition by image content, and reduce duplicate prefix reads and status polls.
+- Add administrator/decision-role `h boss lock` and `h boss unlock`, scoped to a verified occurrence and its original escape time.
+- Show each boss's remaining and original HP separately from the numeric Neon command. Preserve known maxima through battle-log refreshes.
+- [Release notes and verification](docs/release-notes/RELEASE_NOTES_v0.16.31-beta.md).
+
 ## v0.16.30-beta - Boss card damage fallback
 
 - When an OwO battle log is unavailable, the leaderboard can count the damage from a defeated boss card if the fighter's row has exactly one linked ticket.
