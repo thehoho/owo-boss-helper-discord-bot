@@ -120,8 +120,11 @@ class GuildSandbox(unittest.IsolatedAsyncioTestCase):
         data = self.card(mid=201)
         data.update(content="## Lvl 30 Epic Pig\n### Staff **Wear:** worn", components=[{"label":"1/3"}],
                     attachments=[{"url":"https://fixture.invalid/pig.png"}])
+        self.config["inventory_replies"] = {"201": 991}
         self.assertTrue(await self.cog.observe_display(1, 10, 201, data, session))
         self.messages[201].delete.assert_awaited_once()
+        self.messages[991].delete.assert_awaited_once()
+        self.assertFalse(self.config["inventory_replies"])
         for content in ("You defeated a guild boss!", "Mailbox", "Battle result", "Your team", "You dealt 12"):
             other = dict(data, content=data["content"] + " " + content, id="202")
             await self.cog.observe_display(1, 10, 202, other, session)

@@ -1520,6 +1520,7 @@ class BossSession:
         self.hp_confidence_by_page: dict[int, float] = {}
         self.max_by_page = {}
         self.page_versions = {}
+        self.hp_versions = {}
         self.expiry = 0
         self.trigger_id = 0
         self.titles = {}
@@ -1616,6 +1617,7 @@ async def process_boss_page(
     if pair and (maximum is None or maximum == pair[1]):
         session.hp_by_page[page_number], session.max_by_page[page_number] = pair
         session.hp_confidence_by_page[page_number] = hp_confidence
+        session.hp_versions[page_number] = version_ms
     signature = (parse_text, session.hp_by_page.get(page_number))
 
     # Repeated gateway edit events and revisiting a page are common. Ignore the
@@ -1773,6 +1775,7 @@ class BossGenerator(BossLockMixin, commands.Cog):
         self.hp_templates = load_hp_templates()
         self.media = BossMedia()
         self._moderation_slots = asyncio.Semaphore(4)
+        self._guild_media = [asyncio.Semaphore(3) for _ in range(128)]
         self._card_locks = [asyncio.Lock() for _ in range(64)]
         self.boss_sticky_refresh_tasks: dict[int, asyncio.Task[None]] = {}
         self.boss_report_task: asyncio.Task[None] | None = None
@@ -2426,6 +2429,9 @@ class BossGenerator(BossLockMixin, commands.Cog):
                 f"Fighter HIT alert: {fighter_status}\n\n"
                 f"• `/boss-decision-role` — roles allowed to use `{boss_hit}`, "
                 f"`{boss_skip}`, and sticky controls. Decision roles are not pinged.\n"
+                f"• Admins or decision roles: `{helper_command(helper_prefix, 'boss lock')}` / "
+                f"`{helper_command(helper_prefix, 'boss unlock')}` after status + blueprint. "
+                "Grant View Channel, Read Message History, Send Messages and Manage Messages.\n"
                 "• `/boss-fighter-role` — optional persistent role ping after **HIT**. "
                 "Make each fighter role mentionable, or grant the bot **Mention "
                 "@everyone, @here, and All Roles** in the boss-alert channel."
@@ -2829,7 +2835,9 @@ class BossGenerator(BossLockMixin, commands.Cog):
             name=f"{self.ui_emoji('boss_appeared', '⚔️')} Boss command generator",
             value=(
                 f"Send `owo boss i` or `{owo_command(owo_prefix, 'boss i')}`, then open pages `1/3`, `2/3`, "
-                "and `3/3`."
+                "and `3/3`. Current/max HP appears above the numeric Neon command. "
+                f"Show a status first to use `{helper_command(helper_prefix, 'boss lock')}` or "
+                f"`{helper_command(helper_prefix, 'boss unlock')}` (admin or decision role)."
             ),
             inline=False,
         )
@@ -4127,6 +4135,32 @@ class BossGenerator(BossLockMixin, commands.Cog):
                 boss_key=expiry,
             )
 
+    async def capture_inventory(self, guild_id, mid, data, session, title, description, page):
+        cid = session.channel_id
+        if page not in (1, 2, 3) or active_sessions.get(cid) is not session:
+            return
+        if session.owo_message_id not in (None, mid) or mid <= session.trigger_id:
+            return
+        if await self.observe_display(guild_id, cid, mid, data, session):
+            return
+        if locked(self.cooldown_config.get(str(guild_id), {})):
+            return
+        session.owo_message_id = mid
+        version = data.get("edited_timestamp") or data.get("timestamp")
+        stamp = datetime.fromisoformat(version.replace("Z", "+00:00")).timestamp() if version else time.time()
+        version_ms = int(stamp * 1000)
+        if version_ms < session.page_versions.get(page, 0):
+            return
+        session.page_versions[page] = version_ms
+        try:
+            async with asyncio.timeout(18):
+                async with self._guild_media[guild_id % len(self._guild_media)]:
+                    hp, confidence = await self.detect_hp_from_raw(data)
+        except asyncio.TimeoutError:
+            hp, confidence = None, 0.0
+        if active_sessions.get(cid) is session:
+            await process_boss_page(self, cid, mid, title, description, page, hp, confidence, version_ms)
+
     async def observe_display(self, guild_id, cid, mid, data, session=None):
         """Record only a verified active status or a requested inventory page."""
         config = self.cooldown_config.get(str(guild_id), {})
@@ -4158,7 +4192,11 @@ class BossGenerator(BossLockMixin, commands.Cog):
             await self.persist_config()
         if locked(config):
             if kind == "inventory" and session:
-                active_sessions.pop(cid, None)
+                page, title = inventory_title(data)
+                if config.get("blueprint_titles", {}).get(str(page)) != title:
+                    return False
+                if active_sessions.get(cid) is session:
+                    active_sessions.pop(cid, None)
             await self.remove_display(guild_id, cid, mid, data)
             return True
         return False
@@ -4504,6 +4542,13 @@ class BossGenerator(BossLockMixin, commands.Cog):
                     if is_possible_owo_prefixed_command(message.content or "", BOSS_TRIGGER_SUFFIXES) and (
                         is_boss_trigger(message.content, owo_prefix := await get_guild_owo_prefix(message.guild.id))
                     ):
+                        if len(active_sessions) >= 256:
+                            for cid, pending in list(active_sessions.items()):
+                                if pending.expired:
+                                    active_sessions.pop(cid, None)
+                        if len(active_sessions) >= 4096 and message.channel.id not in active_sessions:
+                            await safe_reply(message, "Boss readers are busy. Retry shortly.", mention_author=False)
+                            return
                         active_sessions[message.channel.id] = BossSession(
                             user_id=message.author.id,
                             channel_id=message.channel.id,
@@ -4578,27 +4623,7 @@ class BossGenerator(BossLockMixin, commands.Cog):
                         page_number = extract_boss_page_number(data)
 
                 if boss_title:
-                    if page_number not in (1, 2, 3) or not session:
-                        return
-                    if await self.observe_display(event_gid, session.channel_id,
-                                                  event_mid, data, session):
-                        return
-                    version = data.get("edited_timestamp") or data.get("timestamp")
-                    version_ms = int(datetime.fromisoformat(version.replace("Z", "+00:00")).timestamp() * 1000) if version else int(time.time() * 1000)
-                    detected_hp, hp_confidence = await self.detect_hp_from_raw(data)
-                    if active_sessions.get(session.channel_id) is not session:
-                        return
-                    await process_boss_page(
-                        self,
-                        message.channel.id,
-                        message.id,
-                        boss_title,
-                        description,
-                        page_number,
-                        detected_hp,
-                        hp_confidence,
-                        version_ms,
-                    )
+                    await self.capture_inventory(event_gid, event_mid, data, session, boss_title, description, page_number)
 
         except Exception as exc:
             logger.exception("Unhandled error in on_message: %s", exc)
@@ -4723,27 +4748,7 @@ class BossGenerator(BossLockMixin, commands.Cog):
                 boss_title, description = extract_boss_from_raw(data)
                 if boss_title:
                     page_number = extract_boss_page_number(data)
-                    if page_number not in (1, 2, 3) or not session:
-                        return
-                    if await self.observe_display(event_gid, session.channel_id,
-                                                  event_mid, data, session):
-                        return
-                    version = data.get("edited_timestamp") or data.get("timestamp")
-                    version_ms = int(datetime.fromisoformat(version.replace("Z", "+00:00")).timestamp() * 1000) if version else int(time.time() * 1000)
-                    detected_hp, hp_confidence = await self.detect_hp_from_raw(data)
-                    if active_sessions.get(session.channel_id) is not session:
-                        return
-                    await process_boss_page(
-                        self,
-                        payload.channel_id,
-                        payload.message_id,
-                        boss_title,
-                        description,
-                        page_number,
-                        detected_hp,
-                        hp_confidence,
-                        version_ms,
-                    )
+                    await self.capture_inventory(event_gid, event_mid, data, session, boss_title, description, page_number)
 
         except Exception as exc:
             logger.exception("Unhandled error in on_raw_message_edit: %s", exc)
@@ -4798,6 +4803,7 @@ class BossGenerator(BossLockMixin, commands.Cog):
             if session.expiry and (active != session.expiry or active <= time.time()):
                 return
             same = active > time.time() and config.get("generated_boss_bound_expiry") == active
+            captured_ms = max(session.started_ms, *session.hp_versions.values()) if session.hp_versions else session.started_ms
             if same and config.get("generated_boss_capture_ms", 0) > session.started_ms:
                 return
             if same and config.get("blueprint_titles") and config.get("blueprint_verified_expiry") == active:
@@ -4810,16 +4816,15 @@ class BossGenerator(BossLockMixin, commands.Cog):
                     await channel.send("Conflicting maximum HP. Show a fresh boss status and retry all three pages.")
                     return
                 maxima = [previous[i] or maxima[i] for i in range(3)]
-                if config.get("generated_boss_log_date_ms", 0) >= session.started_ms:
-                    hp_values = list(map(str, config["generated_boss_hp"]))
-                    unknown = []
-                    command, _ = build_command(boss_results, hp_values)
-                else:
-                    for i in unknown.copy():
-                        if config.get("generated_boss_hp") and i not in config.get("generated_boss_unknown", []):
-                            hp_values[i-1] = str(config["generated_boss_hp"][i-1])
+                for i in (1, 2, 3):
+                    newer_log = config.get("generated_boss_log_date_ms", 0) >= max(
+                        session.started_ms, session.hp_versions.get(i, 0)
+                    )
+                    if (newer_log or i in unknown) and config.get("generated_boss_hp") and i not in config.get("generated_boss_unknown", []):
+                        hp_values[i-1] = str(config["generated_boss_hp"][i-1])
+                        if i in unknown:
                             unknown.remove(i)
-                    command, _ = build_command(boss_results, hp_values)
+                command, _ = build_command(boss_results, hp_values)
             if locked(config):
                 return
             if session.expiry and session.expiry == active_key(config) and len(session.titles) == 3:
@@ -4827,7 +4832,7 @@ class BossGenerator(BossLockMixin, commands.Cog):
                 config["blueprint_titles"] = session.titles
             else:
                 config.pop("blueprint_verified_expiry", None)
-            config["generated_boss_capture_ms"] = session.started_ms
+            config["generated_boss_capture_ms"] = captured_ms
             config["generated_boss_max_hp"] = maxima
             config["generated_boss_unknown"] = unknown
             config["generated_boss_command"] = command
@@ -4853,7 +4858,16 @@ class BossGenerator(BossLockMixin, commands.Cog):
                 config.pop("generated_boss_latest_status_message_id", None)
                 config.pop("generated_boss_latest_status_channel_id", None)
             await self.persist_config()
-        await channel.send(format_blueprint(command, maxima, unknown), allowed_mentions=discord.AllowedMentions.none())
+        if guild_id and (locked(config) or (session.expiry and session.expiry != active_key(config))):
+            return
+        sent = await channel.send(format_blueprint(command, maxima, unknown), allowed_mentions=discord.AllowedMentions.none())
+        if guild_id and session.expiry and session.owo_message_id and getattr(sent, "id", None):
+            if locked(config) or session.owo_message_id in config.get("removed_cards", []):
+                await sent.delete()
+                return
+            if str(session.owo_message_id) in config.get("boss_cards", {}):
+                config.setdefault("inventory_replies", {})[str(session.owo_message_id)] = sent.id
+                await self.persist_config()
         if warnings:
             await channel.send(
                 "⚠️ **Parser note**\n"

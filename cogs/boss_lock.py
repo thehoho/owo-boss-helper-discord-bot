@@ -34,6 +34,7 @@ def new_occurrence(config):
     clear_lock(config)
     config.pop("removed_cards", None)
     config.pop("boss_cards", None)
+    config.pop("inventory_replies", None)
     config.pop("blueprint_verified_expiry", None)
 
 
@@ -76,7 +77,9 @@ def remember(config, channel, message, key, kind):
         return False
     cards[str(message)] = row
     if len(cards) > CARD_LIMIT:
-        del cards[min(cards, key=int)]
+        oldest = min(cards, key=int)
+        del cards[oldest]
+        config.get("inventory_replies", {}).pop(oldest, None)
     return True
 
 
@@ -212,7 +215,8 @@ class BossLockMixin:
                 config["boss_cards"].pop(str(mid), None)
                 config["removed_cards"] = (config.get("removed_cards", []) + [mid])[-CARD_LIMIT:]
                 entry = config.get("generated_boss_replies", {}).pop(str(mid), {})
-                for field in ("reply_id", "sticky_mirror_id"):
+                entry["inventory_reply_id"] = config.get("inventory_replies", {}).pop(str(mid), None)
+                for field in ("reply_id", "sticky_mirror_id", "inventory_reply_id"):
                     if entry.get(field):
                         try:
                             await channel.get_partial_message(entry[field]).delete()
