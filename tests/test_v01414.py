@@ -45,7 +45,7 @@ class BattleLogDecoderTests(unittest.TestCase):
                     "date": 1_788_000_000_123,
                     "enemy": {"name": "Boss Team", "team": ["cow", "cat", "pig"]},
                 },
-                "cow": {"name": "Epic Cow"},
+                "cow": {"name": "Epic Cow", "maxHp": 95000},
                 "cat": {"name": "Rare Cat"},
                 "pig": {"name": "Epic Pig"},
             },
@@ -71,6 +71,7 @@ class BattleLogDecoderTests(unittest.TestCase):
             "483ee741-5dbf-4aa8-acdc-a8dd9a4e5914",
         )
         self.assertEqual(result.initial_hp, (84_417, 59_117, 46_745))
+        self.assertEqual(result.max_hp, (95000, None, None))
         self.assertEqual(result.final_hp, (72_001, 0, 40_002))
         self.assertEqual(result.enemy_names, ("Epic Cow", "Rare Cat", "Epic Pig"))
 

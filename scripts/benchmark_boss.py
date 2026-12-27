@@ -99,7 +99,7 @@ async def replay(size, directory):
             data = {"attachments": [{"url": f"https://fixture.invalid/{(g+i)%len(images)}"}]}
             value, _ = await cog.detect_hp_from_raw(data)
             assert value
-            hp.append(value[0] if isinstance(value, tuple) else value)
+            hp.append(f"{value[0]}/{value[1]}" if isinstance(value, tuple) else value)
             samples["image"].append(clock() - then)
         bg.build_command([{"exact": True, "part": "30 pig"}] * 3, hp)
         samples["blueprint"].append(clock() - start)

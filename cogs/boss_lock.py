@@ -2,13 +2,16 @@
 import asyncio
 import time
 import logging
+from datetime import datetime, timezone
 
 import discord
 
 from .message_utils import safe_reply
+from .boss_automod import AutoModMixin, enabled
+from .owo_prefix import get_guild_owo_prefix
 
 logger = logging.getLogger(__name__)
-CARD_LIMIT = 64
+CARD_LIMIT = 256
 
 
 def active_key(config):
@@ -32,6 +35,8 @@ def clear_lock(config):
 
 def new_occurrence(config):
     clear_lock(config)
+    config.pop("moderated_expiry", None)
+    config.pop("reconciled_expiry", None)
     config.pop("removed_cards", None)
     config.pop("boss_cards", None)
     config.pop("inventory_replies", None)
@@ -92,7 +97,7 @@ def notice(config):
             f"The boss expires <t:{key}:R> (<t:{key}:t>).\n\nNeon Blueprint\n{blueprint}")
 
 
-class BossLockMixin:
+class BossLockMixin(AutoModMixin):
     def can_lock(self, member, guild_id):
         roles = self.decision_role_ids(guild_id)
         return bool(getattr(getattr(member, "guild_permissions", None), "administrator", False)
@@ -109,13 +114,18 @@ class BossLockMixin:
         config = self.cooldown_config.setdefault(str(guild.id), {})
         async with self.get_boss_hp_refresh_lock(guild.id):
             if unlock:
-                if not locked(config):
+                if not config.get("boss_lock") and not config.get("helper_rule"):
                     return await reply("No boss is locked.")
                 notices = config.get("lock_notices", {})
                 clear_lock(config)
                 await self.persist_config()
+                removed = await self.retire_rule(guild.id, config)
                 await self.retire_notices(guild.id, notices)
+                if not removed:
+                    return await reply("Card deletion stopped. AutoMod cleanup pending; check the server rule.")
                 return await reply("🔓 Boss unlocked. New OwO cards will stay visible.")
+            if not enabled(guild.id):
+                return await reply("Boss moderation is not enabled for this server.")
             if locked(config):
                 return await reply("This boss is already locked.")
             key = active_key(config)
@@ -125,27 +135,97 @@ class BossLockMixin:
                     or not self.has_recent_generated_boss_command(guild.id)):
                 return await reply("Generate a Neon blueprint for this boss first: open all three `owo boss i` pages.")
             # Confirm the current occurrence before enabling destructive actions.
-            from .boss_generator import fetch_raw_message
+            from .boss_generator import fetch_raw_message, format_blueprint, HP_RETRY
+            if format_blueprint(config["generated_boss_command"], config.get("generated_boss_max_hp"),
+                                config.get("generated_boss_unknown")) == HP_RETRY:
+                return await reply(HP_RETRY)
             cid, mid = config["active_boss_channel_id"], config["active_boss_message_id"]
             current = await fetch_raw_message(self.bot, cid, mid)
             if not current or status_key(current) != key or active_key(config) != key:
                 return await reply("Could not verify this boss. Show a fresh OwO status and try again.")
             remember(config, cid, mid, key, "status")
-            if config.get("blueprint_verified_expiry") != key:
+            if (config.get("blueprint_verified_expiry") != key or config.get("generated_boss_bound_expiry") != key
+                    or int(current.get("id") or 0) != mid or int(current.get("channel_id") or 0) != cid
+                    or int(current.get("guild_id") or guild.id) != guild.id):
                 return await reply("The blueprint changed. Generate it again for this active boss.")
             config["boss_lock"] = key
+            config["moderated_expiry"] = key
             try:
                 await self.persist_config()
             except Exception:
                 clear_lock(config)
+                config.pop("moderated_expiry", None)
                 raise
         self.start_guild_boss_watcher(guild.id)
+        blocked = await self.enable_rule(guild, config, key)
         if active_key(config) == key and config.get("decision_message_id"):
             await self.clear_boss_decision_message(guild.id)
         count = await self.sweep_cards(guild.id, key)
+        count += await self.reconcile_cards(guild, config, key)
         if locked(config) and config.get("boss_lock") == key:
-            await reply(f"Locked until <t:{key}:R>. Removed {count} verified card(s). "
-                        "Inaccessible or unverified cards are left alone.")
+            if str(message.channel.id) not in config.get("lock_notices", {}):
+                await self.send_lock_notice(message.channel, config)
+                await self.persist_config()
+            mode = "AutoMod enabled." if blocked else "AutoMod not confirmed; display cleanup only."
+            await reply(f"Locked until <t:{key}:R>. Removed {count} verified card(s). {mode} "
+                        "Limited coverage: inaccessible, older or unverified cards may remain.")
+
+    async def reconcile_cards(self, guild, config, key):
+        """One bounded pass, only on activation/recovery. Never search ordinary chat for triggers."""
+        from .boss_generator import message_to_raw_data, is_boss_trigger
+        if (not enabled(guild.id) or not locked(config) or config.get("boss_lock") != key
+                or config.get("reconciled_expiry") == key):
+            return 0
+        config["reconciled_expiry"] = key
+        await self.persist_config()
+        channels = list(getattr(guild, "text_channels", ())) + list(getattr(guild, "threads", ()))
+        if not channels:
+            return 0
+        prefix = await get_guild_owo_prefix(guild.id)
+        cutoff = datetime.fromtimestamp(max(key - 3600, time.time() - 3600), timezone.utc)
+        removed = inspected = candidates = 0
+        for channel in channels:
+            if inspected >= 32 or candidates >= 64 or not locked(config) or config["boss_lock"] != key:
+                break
+            if channel.guild.id != guild.id or not guild.me:
+                continue
+            perms = channel.permissions_for(guild.me)
+            send = perms.send_messages_in_threads if isinstance(channel, discord.Thread) else perms.send_messages
+            if not (perms.view_channel and perms.read_message_history and perms.manage_messages and send):
+                continue
+            inspected += 1
+            try:
+                recent = [m async for m in channel.history(limit=25, after=cutoff, oldest_first=False)]
+            except discord.HTTPException:
+                continue
+            anchored = requested = False
+            for message in reversed(recent):
+                if not locked(config) or config["boss_lock"] != key or candidates >= 64:
+                    return removed
+                if not message.author.bot:
+                    if anchored and is_boss_trigger(message.content, prefix):
+                        requested = message.created_at
+                    continue
+                data = message_to_raw_data(message)
+                expiry = status_key(data)
+                if expiry:
+                    anchored, requested = expiry == key, False
+                    if not anchored:
+                        continue
+                    kind = "status"
+                elif anchored and requested and 0 <= (message.created_at - requested).total_seconds() <= 15:
+                    found = inventory_title(data)
+                    if not found or config.get("blueprint_titles", {}).get(str(found[0])) != found[1]:
+                        continue
+                    requested = False
+                    kind = "inventory"
+                else:
+                    continue
+                if remember(config, channel.id, message.id, key, kind):
+                    candidates += 1
+                    removed += await self.remove_display(guild.id, channel.id, message.id)
+        await self.persist_config()
+        return removed
 
     async def retire_notices(self, guild_id, notices):
         for cid, row in list(notices.items())[:CARD_LIMIT]:
@@ -167,7 +247,7 @@ class BossLockMixin:
     async def remove_display(self, guild_id, cid, mid, data=None):
         from .boss_generator import fetch_raw_message
         config = self.cooldown_config.get(str(guild_id), {})
-        if not locked(config):
+        if not enabled(guild_id) or not locked(config):
             return False
         key = config["boss_lock"]
         channel = self.bot.get_channel(cid)
@@ -175,27 +255,28 @@ class BossLockMixin:
             return False
         perms = channel.permissions_for(channel.guild.me)
         send = perms.send_messages_in_threads if isinstance(channel, discord.Thread) else perms.send_messages
-        if not (perms.view_channel and perms.manage_messages and send and (data or perms.read_message_history)):
+        if not (perms.view_channel and perms.manage_messages and send and perms.read_message_history):
             return False
         async with self._card_locks[cid % len(self._card_locks)]:
             async with self._moderation_slots:
                 card = config.get("boss_cards", {}).get(str(mid))
                 if not card or card[:2] != [cid, key] or not locked(config):
                     return False
-                if data is None:
-                    data = await fetch_raw_message(self.bot, cid, mid)
-                    if data and card[2] == "status":
-                        from .boss_generator import detect_boss_outcome, extract_all_text_from_raw, OWO_BOT_ID
-                        if (str((data.get("author") or {}).get("id")) == str(OWO_BOT_ID)
-                                and detect_boss_outcome(extract_all_text_from_raw(data))):
-                            await self.maybe_handle_outcome(guild_id, mid, data)
-                            return False
-                if not data or int(data.get("id") or mid) != mid or int(data.get("channel_id") or cid) != cid:
+                # Gateway and history are hints, not authorization to delete a mutable card.
+                if data is not None and card[2] == "status" and status_key(data) != key:
                     return False
-                if int(data.get("guild_id") or guild_id) != guild_id:
+                data = await fetch_raw_message(self.bot, cid, mid)
+                if not data or int(data.get("id") or 0) != mid or int(data.get("channel_id") or 0) != cid:
+                    return False
+                if (int(data.get("guild_id") or guild_id) != guild_id or not locked(config)
+                        or config["boss_lock"] != key):
                     return False
                 if card[2] == "status":
                     if status_key(data) != key:
+                        from .boss_generator import is_guild_boss_status, OWO_BOT_ID
+                        if (str((data.get("author") or {}).get("id")) == str(OWO_BOT_ID)
+                                and is_guild_boss_status(data)):
+                            await self.maybe_handle_outcome(guild_id, mid, data)
                         return False
                     tracker = self.bot.get_cog("TicketTracker")
                     if tracker:
@@ -204,7 +285,9 @@ class BossLockMixin:
                     found = inventory_title(data)
                     if not found or config.get("blueprint_titles", {}).get(str(found[0])) != found[1]:
                         return False
-                if not locked(config) or config["boss_lock"] != key or config.get("boss_cards", {}).get(str(mid)) != card:
+                if (not enabled(guild_id) or not locked(config) or config["boss_lock"] != key
+                        or config.get("boss_cards", {}).get(str(mid)) != card
+                        or not channel.permissions_for(channel.guild.me).manage_messages):
                     return False
                 try:
                     await channel.get_partial_message(mid).delete()

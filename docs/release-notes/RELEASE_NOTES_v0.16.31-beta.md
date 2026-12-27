@@ -1,19 +1,19 @@
 # v0.16.31-beta — Boss responsiveness, encounter locks and HP pairs
 
-Review candidate. No new hosting, dependency or database migration required. Production rollout is a separate approval.
+Release scope: performance and single-command HP pairs. Destructive moderation and AutoMod stay off in production.
 
 ## Behavior
 
 - `h boss lock` and `h boss unlock` use the configured Helper prefix. Only administrators and members with a configured decision role ID qualify. The lock starts off, requires a fresh active status and a three-page blueprint for that occurrence, and follows the original escape timestamp across restarts. A confirmed defeat, escape, expiry, replacement or staff unlock releases it.
-- The helper checks up to 64 indexed OwO displays per guild and responds to gateway creates/edits. It verifies identity and permissions before removal. It does not intercept user commands, prevent fights or scan arbitrary history. Grant View Channel, Read Message History, Send Messages (including threads where needed) and Manage Messages. Repeated requests share a notice for 30 seconds.
-- Delivered status snapshots can still feed tracking. Deleted cards cannot receive future edits; new cards, mail and outcomes remain important. Without an observed outcome the original expiry is the fallback. Deletion is irreversible. Test in an isolated guild before enabling.
-- Blueprints and lock notices show ordered HP pairs above the independently copyable command. Example: `1/3  300,000 / 300,000`, `2/3  125,000 / 300,000`, `3/3  0 / ?` and numeric `-hp 300000 125000 0 -m`. Numeric arguments match a successful Neon exchange. Slash notation inside the command is unverified. Missing current HP is labeled when using the existing 100,000 placeholder. Legacy commands stay usable but do not authorize a lock.
+- Test guilds only: `BOSS_LOCK_GUILDS` gates deletion. Re-fetch up to 256 indexed displays; reconcile at most 32 accessible channels/active threads × 25 recent messages once per encounter (up to 64 extra candidates). No claim of complete coverage. Require View Channel, Read Message History, Send Messages (including threads) and Manage Messages. Re-fetching reduces but cannot eliminate the Discord edit/delete race.
+- `BOSS_AUTOMOD_GUILDS` separately gates optional whole-command blocking, requiring Manage Server. Match `owo boss`, `owo boss i` or the configured OwO prefix with optional whitespace. Leave ticket, battle and unrelated commands alone. Only remove helper-owned rules. Offline cleanup may require staff intervention. A moderated encounter with no confirmed result expires as unresolved, not as a recorded escape.
+- Blueprints, status replies and lock notices now contain a single copyable command with `-hp 350920/536006 292302/487325 274259/458088 -m`. Preserve weapon arguments and update current HP only. Use OCR or explicit maxima, never initial remaining HP. If a complete command cannot be verified, ask for a retry. Format based on a supplied example; no live Neon response claimed.
 
 ## Performance
 
 Synchronous glyph scoring and config writes stalled the gateway. Repeated prefix queries, overlapping status work and duplicate Neon processing added avoidable traffic. This change uses cached glyph comparisons, bounded background OCR, shared downloads and content-keyed results, prefix invalidation and single-flight reads, serialized atomic saves with fsync, staggered watchers and fewer unnecessary REST fallbacks.
 
-Local Windows replay against `8b6c443`, **median / p95 milliseconds** (nearest-rank p95). This measures the boss listener and processing stages, not production response time.
+Initial PR Windows replay against `8b6c443`, **median / p95 milliseconds**. Final correction replay below. These are not production response times.
 
 | Stage | 320 before | 320 after | 1,000 before | 1,000 after |
 |---|---:|---:|---:|---:|
@@ -38,7 +38,7 @@ Run `python scripts/benchmark_boss.py` locally; set `BOSS_REPLAY_ROOT` to an iso
 
 ## Validation and release gate
 
-- [x] `python -m unittest discover -s tests -q`: 322 passing, including mocked multi-channel and cross-guild events, denial, duplicate cleanup, restored state, HP freshness and image fixtures.
-- [x] Offline concurrent replay at both sizes.
-- [ ] Controlled Discord test guild with isolated bot/data: verify real OwO payloads, Neon paste, permissions, lock/restart/release, tracker behavior after removal and unaffected mail/results. Do not use production channels.
-- [ ] Review and explicit production approval. Back up and validate state before rollout; monitor gateway health, rate limits, resources and commands after startup.
+- [x] `python -m unittest discover -s tests -q`: 328 passing, including mocked multi-channel and cross-guild events, denial, duplicate cleanup, restored state, HP freshness and image fixtures.
+- [x] Final quick replay at 320 / 1,000 guilds: command p95 19.30 / 31.48 ms; event-loop p95 17.71 / 15.61 ms; uncached OCR p95 96.07 / 100.23 ms.
+- [ ] Before moderation enablement: test real Discord permissions, cards, AutoMod cleanup, lock/restart/release and unaffected mail/results in isolated guilds. No destructive community tests.
+- [x] Release authorized without live Neon confirmation, with both moderation gates off. Validate backups, pin merged SHA, check gateway, resources and logs at restart, +5 and +15 minutes.

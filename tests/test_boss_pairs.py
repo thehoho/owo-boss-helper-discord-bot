@@ -7,6 +7,20 @@ from cogs import boss_generator as bg
 
 
 class PairTests(unittest.IsolatedAsyncioTestCase):
+    def test_screenshot_style_and_followup(self):
+        parts = ["73 dragon cstaff 40,21,73 absolve 24 lifesteal 0",
+                 "56 sheep pstaff 20,1,12 -hp 10 att 36",
+                 "82 unicorn aedge 96,29,95 knowledge 0 enrage 52"]
+        cmd, _ = bg.build_command([dict(part=p, exact=True) for p in parts],
+                                  ["350920", "292302", "274259"], [536006, 487325, 458088])
+        self.assertEqual(bg.format_blueprint(cmd), "`neon b myself vs " + ", ".join(parts)
+                         + " -hp 350920/536006 292302/487325 274259/458088 -m`")
+        saved = cmd.replace("neon b myself", "neonb   ") + " -qe52"
+        self.assertEqual(bg.replace_command_hp(saved, (0, 9000, 643)),
+                         saved.rsplit("-hp", 1)[0] + "-hp 0/536006 9000/487325 643/458088 -m -qe52")
+        with self.assertRaises(ValueError):
+            bg.replace_command_hp(saved, (0, 500000, 643))
+
     async def test_log_must_be_newer_and_keep_original_maxima(self):
         now = int(time.time())
         expiry = now + 1200
@@ -30,6 +44,8 @@ class PairTests(unittest.IsolatedAsyncioTestCase):
             await cog.refresh_generated_boss_command_from_logs(1, 2, 3, data)
             self.assertEqual(state["generated_boss_hp"], expected)
             self.assertEqual(state["generated_boss_max_hp"], [150, 250, 350])
+        self.assertIn("-hp 0/150 120/250 211/350 -m", state["generated_boss_command"])
+        self.assertEqual(cog.upsert_generated_boss_reply.await_args.args[-1], state["generated_boss_command"])
 
     def test_original_images(self):
         templates = bg.load_hp_templates()
@@ -41,10 +57,11 @@ class PairTests(unittest.IsolatedAsyncioTestCase):
     def test_numeric_neon_and_missing_max(self):
         cmd = "neon b myself vs a, b, c -hp 300000 125000 0 -m"
         result = bg.format_blueprint(cmd, [300000, 300000, None])
-        self.assertEqual(result.splitlines(), ["1/3  300,000 / 300,000", "2/3  125,000 / 300,000",
-                                              "3/3  0 / ?", f"`{cmd}`"])
-        self.assertEqual(bg.format_blueprint(cmd), f"`{cmd}`")
-        self.assertIn("placeholder", bg.format_blueprint(cmd, [None]*3, [1]))
+        self.assertEqual(result, bg.HP_RETRY)
+        self.assertEqual(bg.format_blueprint(cmd), bg.HP_RETRY)
+        self.assertEqual(bg.format_blueprint(cmd, [300000]*3, [1]), bg.HP_RETRY)
+        self.assertEqual(bg.format_blueprint(cmd, [300000]*3),
+                         "`neon b myself vs a, b, c -hp 300000/300000 125000/300000 0/300000 -m`")
 
     async def test_revisits_versions_and_page_order(self):
         session = bg.BossSession(1, 17)
@@ -63,4 +80,4 @@ class PairTests(unittest.IsolatedAsyncioTestCase):
             ]:
                 await bg.process_boss_page(cog, 17, 31, "Lvl 30 pig", "info", page, pair, score, version)
         self.assertEqual(cog.cooldown_config["4"]["generated_boss_max_hp"], [110, 220, 330])
-        self.assertIn("-hp 110 80 0 -m", channel.send.await_args.args[0])
+        self.assertIn("-hp 110/110 80/220 0/330 -m", channel.send.await_args.args[0])

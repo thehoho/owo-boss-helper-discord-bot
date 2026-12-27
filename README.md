@@ -19,9 +19,9 @@ Run `/setup-guide` in a server with the bot. The default text prefix is `h`; ser
 
 ## Boss cards and blueprints
 
-Show a fresh `owo boss` status, then open all three `owo boss i` pages. The helper shows current/max HP in page order above the copyable numeric Neon command. A `?` means the value could not be verified.
+Show a fresh `owo boss` status, then open all three `owo boss i` pages. Copy the single Neon command including `-hp 350920/536006 292302/487325 274259/458088 -m`. If HP cannot be verified the helper asks you to retry.
 
-Administrators and members of a configured `/boss-decision-role` can use `h boss lock` and `h boss unlock` with the server's Helper prefix. The lock is off by default. It removes verified displays of this encounter where permissions allow, not OwO commands or battles. See [setup and limitations](docs/REFERENCE.md#temporary-boss-lock).
+Boss moderation is disabled by default, pending controlled tests. On allowlisted test servers, administrators or configured decision roles can use `h boss lock` and `h boss unlock` with the server's Helper prefix. Display cleanup and optional AutoMod are separately gated. See [setup and limitations](docs/REFERENCE.md#temporary-boss-lock).
 
 ## Documentation
 

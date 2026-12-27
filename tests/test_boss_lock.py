@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import re
 import time
 import unittest
 from types import SimpleNamespace as NS
@@ -7,10 +8,12 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from cogs import boss_generator as bg
 from cogs.boss_lock import locked, remember, status_key, new_occurrence
+from cogs.boss_automod import display_pattern
 
 
 class GuildSandbox(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch.dict("os.environ", BOSS_LOCK_GUILDS="1", BOSS_AUTOMOD_GUILDS=""))
         self.expiry = int(time.time()) + 500
         self.guild = NS(id=1, me=object())
         self.mod = NS(id=88, bot=False, roles=[NS(id=444)], guild_permissions=NS(administrator=False, manage_guild=True))
@@ -65,6 +68,77 @@ class GuildSandbox(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_message(self.msg)
         self.assertIn("No boss", self.reply.await_args.args[1])
 
+    async def test_moderation_disabled_by_default(self):
+        with patch.dict("os.environ", BOSS_LOCK_GUILDS=""):
+            await self.cog.on_message(self.msg)
+            self.assertIn("not enabled", self.reply.await_args.args[1])
+            self.config["boss_lock"] = self.expiry
+            remember(self.config, 10, 100, self.expiry, "status")
+            self.assertEqual(await self.cog.sweep_cards(1, self.expiry), 0)
+            self.fetch.assert_not_called()
+
+    async def test_automod_exact_commands_and_ownership(self):
+        for prefix in ("w", "g", "o", "?", "$", ".", "!!"):
+            rule = re.compile(display_pattern(prefix))
+            for ok in ("OwObOss", "owo boss i", prefix+"boss", prefix+"  BOSS I", prefix+"bossi"):
+                self.assertTrue(rule.fullmatch(ok))
+            for bad in ("boss", "owo boss fight", "owo boss t", "please owo boss", "xboss", "h boss lock"):
+                self.assertFalse(rule.fullmatch(bad))
+        self.guild.me = NS(guild_permissions=NS(manage_guild=True))
+        self.guild.create_automod_rule = AsyncMock(return_value=NS(id=47))
+        self.config["boss_lock"] = self.expiry
+        self.cog.bot.user = NS(id=99)
+        self.cog.bot.get_guild = lambda _: self.guild
+        with patch.dict("os.environ", BOSS_AUTOMOD_GUILDS="1"), patch(
+                "cogs.boss_automod.get_guild_owo_prefix", return_value="g"):
+            self.assertTrue(await self.cog.enable_rule(self.guild, self.config, self.expiry))
+        args = self.guild.create_automod_rule.await_args.kwargs
+        own = NS(id=47, creator_id=99, name=args["name"], trigger=args["trigger"], delete=AsyncMock())
+        staff = NS(id=48, creator_id=21, name=args["name"], delete=AsyncMock())
+        self.guild.fetch_automod_rules = AsyncMock(return_value=[staff, own])
+        await self.cog.lock_command(self.msg, True)
+        own.delete.assert_awaited_once()
+        staff.delete.assert_not_called()
+        self.assertNotIn("helper_rule", self.config)
+
+    async def test_bounded_thread_history_once(self):
+        self.config["boss_lock"] = self.expiry
+        channel = self.channels[20]
+        self.guild.threads = [channel, self.channels[30]]
+        async def history(**kwargs):
+            self.assertEqual(kwargs["limit"], 25)
+            yield NS(author=NS(bot=True), id=202)
+        channel.history = Mock(side_effect=history)
+        with patch.object(bg, "message_to_raw_data", return_value=self.card(cid=20, mid=202)), patch.object(
+                bg, "get_guild_owo_prefix", return_value="w"):
+            self.assertEqual(await self.cog.reconcile_cards(self.guild, self.config, self.expiry), 1)
+            self.assertEqual(await self.cog.reconcile_cards(self.guild, self.config, self.expiry), 0)
+        channel.history.assert_called_once()
+        self.messages[202].delete.assert_awaited_once()
+
+    async def test_changed_result_and_expiry_during_fetch(self):
+        self.config["boss_lock"] = self.expiry
+        remember(self.config, 10, 100, self.expiry, "status")
+        self.cog.maybe_handle_outcome = AsyncMock()
+        self.fetch.side_effect = lambda *args: dict(self.card(), content="Guild Boss Defeated! Top 10 Damage Dealt")
+        self.assertFalse(await self.cog.remove_display(1, 10, 100, self.card()))
+        self.cog.maybe_handle_outcome.assert_awaited_once()
+        def change(*args):
+            new_occurrence(self.config)
+            return self.card()
+        self.fetch.side_effect = change
+        self.assertFalse(await self.cog.remove_display(1, 10, 100, self.card()))
+        self.assertNotIn(100, self.messages)
+
+    async def test_missing_status_is_not_reported_as_escape(self):
+        self.config.update(boss_lock=self.expiry, moderated_expiry=self.expiry, removed_cards=[100])
+        self.cog.record_boss_report_outcome = AsyncMock()
+        with patch("time.time", return_value=self.expiry + 1):
+            await self.cog.finish_boss_escape(1, 100, self.expiry, boss_key=self.expiry)
+        self.assertEqual(self.config["last_result"], "unresolved")
+        self.cog.record_boss_report_outcome.assert_not_called()
+        self.assertFalse(locked(self.config))
+
     async def test_multiple_channels_recovery_and_no_orphans(self):
         for cid in (20, 30):
             remember(self.config, cid, cid+100, self.expiry, "status")
@@ -74,7 +148,7 @@ class GuildSandbox(unittest.IsolatedAsyncioTestCase):
         for mid in (100, 120, 500, 501):
             self.messages[mid].delete.assert_awaited_once()
         self.assertNotIn(130, self.messages)
-        self.assertIn("12,345", self.channels[20].send.await_args.args[0])
+        self.assertIn("-hp 1/12345 2/23456 3/34567 -m", self.channels[20].send.await_args.args[0])
         self.assertIn(f"<t:{self.expiry}:R>", self.channels[10].send.await_args.args[0])
         self.assertEqual(self.tracker.queue_boss_snapshot_data.call_count, 2)
         self.cog.cooldown_config["1"] = copy.deepcopy(self.config)
@@ -121,6 +195,7 @@ class GuildSandbox(unittest.IsolatedAsyncioTestCase):
         data.update(content="## Lvl 30 Epic Pig\n### Staff **Wear:** worn", components=[{"label":"1/3"}],
                     attachments=[{"url":"https://fixture.invalid/pig.png"}])
         self.config["inventory_replies"] = {"201": 991}
+        self.fetch.side_effect = lambda bot, cid, mid: data if mid == 201 else None
         self.assertTrue(await self.cog.observe_display(1, 10, 201, data, session))
         self.messages[201].delete.assert_awaited_once()
         self.messages[991].delete.assert_awaited_once()
@@ -176,6 +251,7 @@ class GuildSandbox(unittest.IsolatedAsyncioTestCase):
             data.update(content="## Lvl 30 Epic Pig\n### Staff **Wear:** worn", components=[{"label":"1/3"}],
                         attachments=[{"url":"https://fixture.invalid/pig.png"}])
             message = NS(author=NS(id=bg.OWO_BOT_ID, bot=True), guild=self.guild, channel=self.channels[10], id=240)
+            self.fetch.side_effect = lambda *args: data
             with patch.object(bg, "message_to_raw_data", return_value=data):
                 await self.cog.on_message(message)
             self.messages[240].delete.assert_awaited_once()
