@@ -30,7 +30,7 @@ from .helper_prefix import (
     parse_helper_command_argument,
 )
 from .message_utils import safe_reply
-from .owo_prefix import get_guild_owo_prefix, is_owo_prefixed_command
+from .owo_prefix import get_guild_owo_prefix, is_owo_prefixed_command, is_possible_owo_prefixed_command
 from .team_templates import (
     OWO_BOT_ID,
     TeamMember,
@@ -2574,6 +2574,8 @@ class XPTools(commands.Cog):
             )
             if reminder_argument is not None:
                 await self.handle_reminder_argument(message, reminder_argument)
+                return
+            if not is_possible_owo_prefixed_command(message.content or "", BATTLE_COMMAND_SUFFIXES):
                 return
             owo_prefix = await get_guild_owo_prefix(message.guild.id)
             if is_owo_prefixed_command(message.content or "", owo_prefix, BATTLE_COMMAND_SUFFIXES):
