@@ -1044,8 +1044,14 @@ def _recognize_hp_run(
     return [(single_char, single_score)] if single_char is not None else []
 
 
-def read_hp_from_image_bytes(image_bytes: bytes, templates: dict[str, list[Image.Image]]) -> tuple[str | None, float]:
-    """Read the left/current HP from OwO's fixed 600x140 boss image."""
+def read_hp_from_image_bytes(image_bytes, templates):
+    """Compatibility interface for consumers needing only current HP."""
+    pair, score = read_hp_pair(image_bytes, templates)
+    return (pair[0] if pair else None), score
+
+
+def read_hp_pair(image_bytes, templates) -> tuple[tuple[str, int] | None, float]:
+    """Read both sides using the original glyph confidence and range checks."""
     if not templates:
         return None, 0.0
     try:
@@ -1110,7 +1116,7 @@ def read_hp_from_image_bytes(image_bytes: bytes, templates: dict[str, list[Image
             return None, confidence
     except ValueError:
         return None, confidence
-    return current, confidence
+    return (current, int(maximum)), confidence
 
 
 def is_guild_boss_status(data: dict[str, Any]) -> bool:
@@ -1489,6 +1495,20 @@ def build_command(boss_results: list, hp_values: list) -> tuple:
 # ──────────────────────────────────────────────────────────────
 
 
+def format_blueprint(command, maxima=None, unknown=None):
+    numbers = re.search(r" -hp (\d+) (\d+) (\d+)\b", command)
+    if not numbers or not maxima or len(maxima) != 3:
+        return f"`{command}`"
+    lines = []
+    for i, (current, maximum) in enumerate(zip(numbers.groups(), maxima), 1):
+        left = "?" if i in (unknown or []) else f"{int(current):,}"
+        right = f"{maximum:,}" if maximum else "?"
+        lines.append(f"{i}/3  {left} / {right}")
+    if unknown:
+        lines.append("⚠ Unknown current HP uses 100,000 as a command placeholder.")
+    return "\n".join(lines + [f"`{command}`"])
+
+
 class BossSession:
     def __init__(self, user_id: int, channel_id: int):
         self.user_id = user_id
@@ -1498,7 +1518,11 @@ class BossSession:
         self.page_texts: dict[int, str] = {}
         self.hp_by_page: dict[int, str] = {}
         self.hp_confidence_by_page: dict[int, float] = {}
-        self.page_signatures: dict[int, str] = {}
+        self.max_by_page = {}
+        self.page_versions = {}
+        self.expiry = 0
+        self.started_ms = int(time.time() * 1000)
+        self.page_signatures = {}
         self.created_at = time.monotonic()
 
     @property
@@ -1553,8 +1577,9 @@ async def process_boss_page(
     boss_title: str,
     description: str,
     page_number: int | None,
-    detected_hp: str | None = None,
+    detected_hp: tuple[str, int] | None = None,
     hp_confidence: float = 0.0,
+    version_ms: int = 0,
 ) -> None:
     session = active_sessions.get(channel_id)
     if session is None:
@@ -1575,7 +1600,21 @@ async def process_boss_page(
         return
 
     parse_text = _build_parse_text(boss_title, description)
-    signature = hashlib.sha1(parse_text.encode("utf-8", errors="ignore")).hexdigest()
+    if session.page_versions.get(page_number, 0) > version_ms:
+        return
+    session.page_versions[page_number] = version_ms
+    pair = detected_hp if hp_confidence >= 0.65 else None
+    if pair is None:
+        match = re.search(r"\b([\d,]+)\s*/\s*([\d,]{3,})\b", description)
+        if match:
+            left, right = (s.replace(",", "") for s in match.groups())
+            if left.isdigit() and right.isdigit() and 0 <= int(left) <= int(right) and int(right):
+                pair = (left, int(right))
+    maximum = session.max_by_page.get(page_number)
+    if pair and (maximum is None or maximum == pair[1]):
+        session.hp_by_page[page_number], session.max_by_page[page_number] = pair
+        session.hp_confidence_by_page[page_number] = hp_confidence
+    signature = (parse_text, session.hp_by_page.get(page_number))
 
     # Repeated gateway edit events and revisiting a page are common. Ignore the
     # page only when the exact same content is already stored in that slot.
@@ -1584,8 +1623,6 @@ async def process_boss_page(
 
     is_new_page = page_number not in session.page_texts
     session.page_texts[page_number] = parse_text
-    session.hp_by_page[page_number] = detected_hp or extract_hp_from_embed(description)
-    session.hp_confidence_by_page[page_number] = hp_confidence
     session.page_signatures[page_number] = signature
 
     action = "captured" if is_new_page else "updated"
@@ -3433,13 +3470,13 @@ class BossGenerator(commands.Cog):
             self._pending_write = asyncio.create_task(write())
         await asyncio.shield(self._pending_write)
 
-    async def detect_hp_from_raw(self, data: dict[str, Any]) -> tuple[str | None, float]:
+    async def detect_hp_from_raw(self, data: dict[str, Any]) -> tuple[tuple[str, int] | None, float]:
         if self.http_session is None or self.http_session.closed:
             self.http_session = aiohttp.ClientSession()
         for url in extract_media_urls(data)[:8]:
             try:
                 hp, confidence = await asyncio.wait_for(
-                    self.media.read(self.http_session, url, self.hp_templates, read_hp_from_image_bytes), 12
+                    self.media.read(self.http_session, url, self.hp_templates, read_hp_pair), 12
                 )
                 if hp is not None:
                     logger.info("HP image detected %s (confidence %.2f)", hp, confidence)
@@ -3621,7 +3658,7 @@ class BossGenerator(commands.Cog):
         if not callable(get_partial_message):
             return
 
-        content = f"`{command}`"
+        content = format_blueprint(command, config.get("generated_boss_max_hp"), config.get("generated_boss_unknown"))
         if reply_id and not same_command:
             try:
                 await get_partial_message(reply_id).edit(content=content)
@@ -3756,11 +3793,17 @@ class BossGenerator(commands.Cog):
             if (
                 freshest is not None
                 and freshest.timestamp_ms > previous_timestamp
+                and freshest.timestamp_ms >= config.get("generated_boss_capture_ms", 0)
+                and config.get("generated_boss_bound_expiry") == expiry
+                and config.get("generated_boss_command") == command
+                and (not config.get("active_boss_expires_at") or config["active_boss_expires_at"] == expiry)
+                and not any(m and h > m for h, m in zip(freshest.final_hp, config.get("generated_boss_max_hp") or []))
                 and self.battle_log_matches_boss_lifetime(freshest, expiry or bound_expiry)
             ):
                 command = replace_command_hp(command, freshest.final_hp)
                 config["generated_boss_command"] = command
                 config["generated_boss_hp"] = list(freshest.final_hp)
+                config["generated_boss_unknown"] = []
                 config["generated_boss_log_uuid"] = freshest.uuid
                 config["generated_boss_log_date_ms"] = freshest.timestamp_ms
                 changed = True
@@ -4360,6 +4403,9 @@ class BossGenerator(commands.Cog):
                             user_id=message.author.id,
                             channel_id=message.channel.id,
                         )
+                        active_sessions[message.channel.id].expiry = int(
+                            self.cooldown_config.get(str(message.guild.id), {}).get("active_boss_expires_at") or 0
+                        )
                         logger.info(
                             "Boss reader armed by %s in #%s with OwO prefix %s",
                             message.author,
@@ -4424,7 +4470,13 @@ class BossGenerator(commands.Cog):
                         page_number = extract_boss_page_number(data)
 
                 if boss_title:
+                    if page_number not in (1, 2, 3) or not session:
+                        return
+                    version = data.get("edited_timestamp") or data.get("timestamp")
+                    version_ms = int(datetime.fromisoformat(version.replace("Z", "+00:00")).timestamp() * 1000) if version else int(time.time() * 1000)
                     detected_hp, hp_confidence = await self.detect_hp_from_raw(data)
+                    if active_sessions.get(session.channel_id) is not session:
+                        return
                     await process_boss_page(
                         self,
                         message.channel.id,
@@ -4434,6 +4486,7 @@ class BossGenerator(commands.Cog):
                         page_number,
                         detected_hp,
                         hp_confidence,
+                        version_ms,
                     )
 
         except Exception as exc:
@@ -4549,7 +4602,13 @@ class BossGenerator(commands.Cog):
                 boss_title, description = extract_boss_from_raw(data)
                 if boss_title:
                     page_number = extract_boss_page_number(data)
+                    if page_number not in (1, 2, 3) or not session:
+                        return
+                    version = data.get("edited_timestamp") or data.get("timestamp")
+                    version_ms = int(datetime.fromisoformat(version.replace("Z", "+00:00")).timestamp() * 1000) if version else int(time.time() * 1000)
                     detected_hp, hp_confidence = await self.detect_hp_from_raw(data)
+                    if active_sessions.get(session.channel_id) is not session:
+                        return
                     await process_boss_page(
                         self,
                         payload.channel_id,
@@ -4559,6 +4618,7 @@ class BossGenerator(commands.Cog):
                         page_number,
                         detected_hp,
                         hp_confidence,
+                        version_ms,
                     )
 
         except Exception as exc:
@@ -4567,6 +4627,8 @@ class BossGenerator(commands.Cog):
     # ── Generator result ───────────────────────────────────────
 
     async def finish_generator(self, channel: discord.abc.Messageable, session: BossSession) -> None:
+        if active_sessions.get(session.channel_id) is not session:
+            return
         active_sessions.pop(session.channel_id, None)
 
         blocks: list[str] = []
@@ -4603,16 +4665,40 @@ class BossGenerator(commands.Cog):
 
         # Send the command as normal message content rather than inside an embed.
         # Inline code in a regular message is much easier to copy on Discord mobile.
-        await channel.send(f"`{command}`")
+        maxima = [session.max_by_page.get(i) for i in (1, 2, 3)]
+        unknown = [i for i in (1, 2, 3) if i not in session.hp_by_page]
         guild_id = int(getattr(getattr(channel, "guild", None), "id", 0) or 0)
         if guild_id:
             config = self.cooldown_config.setdefault(str(guild_id), {})
+            active = int(config.get("active_boss_expires_at") or 0)
+            if session.expiry and (active != session.expiry or active <= time.time()):
+                return
+            same = active > time.time() and config.get("generated_boss_bound_expiry") == active
+            if same and config.get("generated_boss_capture_ms", 0) > session.started_ms:
+                return
+            if same:
+                previous = config.get("generated_boss_max_hp") or [None] * 3
+                maxima = [previous[i] or maxima[i] for i in range(3)]
+                if config.get("generated_boss_log_date_ms", 0) >= session.started_ms:
+                    hp_values = list(map(str, config["generated_boss_hp"]))
+                    unknown = []
+                    command, _ = build_command(boss_results, hp_values)
+                else:
+                    for i in unknown.copy():
+                        if config.get("generated_boss_hp") and i not in config.get("generated_boss_unknown", []):
+                            hp_values[i-1] = str(config["generated_boss_hp"][i-1])
+                            unknown.remove(i)
+                    command, _ = build_command(boss_results, hp_values)
+            config["generated_boss_capture_ms"] = session.started_ms
+            config["generated_boss_max_hp"] = maxima
+            config["generated_boss_unknown"] = unknown
             config["generated_boss_command"] = command
             config["generated_boss_hp"] = [int(value) for value in hp_values]
             config["generated_boss_created_at"] = int(time.time())
-            config["generated_boss_log_date_ms"] = 0
-            config.pop("generated_boss_log_uuid", None)
-            config["generated_boss_replies"] = {}
+            if not same:
+                config["generated_boss_log_date_ms"] = 0
+                config.pop("generated_boss_log_uuid", None)
+                config["generated_boss_replies"] = {}
             active_expiry = int(config.get("active_boss_expires_at") or 0)
             if (
                 active_expiry > int(time.time())
@@ -4629,6 +4715,7 @@ class BossGenerator(commands.Cog):
                 config.pop("generated_boss_latest_status_message_id", None)
                 config.pop("generated_boss_latest_status_channel_id", None)
             await self.persist_config()
+        await channel.send(format_blueprint(command, maxima, unknown), allowed_mentions=discord.AllowedMentions.none())
         if warnings:
             await channel.send(
                 "⚠️ **Parser note**\n"
