@@ -146,6 +146,53 @@ class GuildSandbox(unittest.IsolatedAsyncioTestCase):
         staff.delete.assert_not_called()
         self.assertNotIn("helper_rule", self.config)
 
+    def test_standalone_status_argument_only(self):
+        for prefix in ("w", "o", "g", "a.b", "+", "?!"):
+            pattern = re.compile(display_pattern(prefix))
+            for p in ("owo", prefix):
+                for base in (p+"boss", p.upper()+"  BoSs"):
+                    for suffix in ("", " a", "\tA  "):
+                        self.assertIsNotNone(pattern.search("  "+base+suffix))
+                    for suffix in ("a", " i", "i", " info", " inspect", " inventory", " t", " ticket",
+                                   " attack", " all", " a i", " a?", " a second time", " aa"):
+                        self.assertIsNone(pattern.search(base+suffix))
+                    self.assertIsNone(pattern.search("please use "+base+" a"))
+        self.assertIsNone(re.search(display_pattern("w"), "gboss a"))
+
+    async def test_v034_upgrade_preserves_lock_sticky_and_foreign_rules(self):
+        self.mock_rules()
+        channel = self.sticky_setup()
+        with patch.dict("os.environ", BOSS_AUTOMOD_GUILDS="1"), patch(
+                "cogs.boss_automod.get_guild_owo_prefix", return_value="w"):
+            with patch("cogs.boss_automod.display_pattern", return_value=r"(?i)^\s*(?:owo|w)\s*boss\s*$"):
+                await self.cog.enable_rule(self.guild, self.config, self.expiry)
+            old, = self.rules
+            staff = NS(id=48, creator_id=21, name=old.name, trigger=old.trigger, delete=AsyncMock())
+            self.rules.append(staff)
+            await self.cog.refresh_lock_sticky(1, self.config)
+            self.cog.queue_reconciliation(self.guild, self.config, self.expiry)
+            await asyncio.gather(*self.cog._recovery_tasks)
+            old.delete.assert_awaited_once()
+            staff.delete.assert_not_called()
+            self.assertEqual(len(self.rules), 2)
+            self.assertEqual(self.rules[-1].trigger.regex_patterns, [display_pattern("w")])
+            self.assertTrue(self.config["helper_rule"]["verified"])
+            self.assertEqual(self.config["boss_lock"], self.expiry)
+            self.assertEqual(self.config["lock_notices"]["20"]["id"], 1020)
+            channel.send.assert_awaited_once()
+
+    async def test_status_argument_fallback_only_removes_verified_owo_response(self):
+        self.config["boss_lock"] = self.expiry
+        self.msg.content = "owoboss a"
+        await self.cog.on_message(self.msg)
+        self.assertNotIn(self.msg.id, self.messages)
+        await self.cog.observe_display(1, 10, 111, self.card(mid=111))
+        self.messages[111].delete.assert_awaited_once()
+        # Even if the initial event was status, don't remove a changed inspection page.
+        self.fetch.side_effect = lambda *args: dict(self.card(mid=112), content="## Lvl 30 Epic Pig\n### Staff **Wear:** worn")
+        await self.cog.observe_display(1, 10, 112, self.card(mid=112))
+        self.assertNotIn(112, self.messages)
+
     async def test_rule_readback_rejects_drift_and_disabled_rules(self):
         self.mock_rules()
         self.config["boss_lock"] = self.expiry

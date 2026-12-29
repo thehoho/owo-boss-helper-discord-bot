@@ -50,6 +50,7 @@ def new_occurrence(config):
 
 
 def status_key(data):
+    """Verify the resulting OwO card, never infer deletability from the command that preceded it."""
     from . import boss_generator as bg
     if str((data.get("author") or {}).get("id")) != str(bg.OWO_BOT_ID):
         return 0
@@ -164,8 +165,8 @@ class BossLockMixin(AutoModMixin):
 
         async def recover():
             try:
-                # The previous beta also matched inventory. Retire only our own
-                # exact saved rule before creating the narrower replacement.
+                # Rule grammar can change between releases. Only replace our
+                # exact saved rule, preserving the encounter and sticky.
                 if record:
                     from .boss_automod import display_pattern, get_guild_owo_prefix
                     if record["pattern"] != display_pattern(await get_guild_owo_prefix(guild.id)):
