@@ -1,3 +1,8 @@
+## v0.16.33-beta - Defeat counts and all-time hitters
+
+- Keep confirmed wins when a pre-defeat status card is edited later. Attribute results to their Pacific event date, including encounters spanning reset.
+- Add a paginated server ranking by each player's best single ticket. Show server, player and battle link on the global all-time board, keeping resolved player names independently of log availability.
+
 ## Hosted moderation rollout
 
 - Enable manual boss locks and optional Discord AutoMod across servers. Require a live boss status, not an inventory scan. Post one concise lock notice with the current Neon command when available.
