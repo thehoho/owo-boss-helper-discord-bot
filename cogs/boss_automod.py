@@ -6,7 +6,8 @@ from secrets import token_hex
 
 import discord
 
-from .owo_prefix import get_guild_owo_prefix, normalize_owo_prefix
+from .boss_commands import display_pattern
+from .owo_prefix import get_guild_owo_prefix
 
 logger = logging.getLogger(__name__)
 WARNING = "This boss is locked. Save your tickets."
@@ -17,16 +18,6 @@ def enabled(guild_id, feature="BOSS_LOCK_GUILDS"):
     # Only a standalone operator-supplied wildcard enables all guilds.
     scope = os.getenv(feature, "").strip()
     return scope == "*" or str(int(guild_id)) in {s.strip() for s in scope.split(",")}
-
-
-def display_pattern(prefix):
-    prefix = normalize_owo_prefix(prefix)
-    if not prefix:
-        raise ValueError("Invalid display prefix")
-    literal = "".join("\\" + c if c in ".$?+*" else c for c in prefix)
-    # Only the bare command and a separate "a" are confirmed status requests.
-    # Keep this an anchored allowlist of blocked forms (Discord's Rust regex).
-    return rf"(?i)^\s*(?:owo|{literal})\s*boss(?:\s+a)?\s*$"
 
 
 def rule_issue(rule, record, creator_id):

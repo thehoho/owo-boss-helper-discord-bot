@@ -2,7 +2,7 @@
 cogs/boss_generator.py — automatic OwO boss command generator and cooldown tracker.
 
 Generator:
-- Watches only exact OwO boss-inventory commands after whitespace is removed:
+- Watches OwO boss inspection commands by their first argument:
   `owobossi` and `wbossi` (so `owo boss i`, `owoboss i`, `w boss i`, etc. work).
 - Reads the three paginated OwO boss cards, orders them by the visible 1/3–3/3 counter, and posts the Neon battle command.
 
@@ -21,6 +21,7 @@ from .boss_lock import (
     BossLockMixin, NOTICE_DEPTH, active_key, locked, new_occurrence, remember, status_key,
 )
 from .boss_automod import enabled as moderation_enabled
+from .boss_commands import boss_command_kind, possible_boss_command
 import os
 from copy import deepcopy
 from functools import lru_cache
@@ -69,8 +70,6 @@ from .team_guides import (
 from .owo_prefix import (
     OWO_PREFIX_DEFAULT,
     get_guild_owo_prefix,
-    is_owo_prefixed_command,
-    is_possible_owo_prefixed_command,
     owo_command,
 )
 from .ui_emojis import ensure_ui_emojis, ui_emoji_text
@@ -90,10 +89,6 @@ PAGE_POSITION_SEARCH_RE = re.compile(r"(?<!\d)([1-3])\s*/\s*3(?!\d)")
 
 # Official verified OwO Bot user ID.
 OWO_BOT_ID = 408785106942164992
-
-# OwO command suffixes accepted after all whitespace is removed. The actual
-# short prefix is read per server from the shared OwO prefix setting.
-BOSS_TRIGGER_SUFFIXES = {"bossi"}
 
 # Lightweight public helper commands. Whitespace and capitalization are ignored.
 PREFIX_COOLDOWN_TRIGGERS = {"hbosscd", "hbosscooldown"}
@@ -175,7 +170,7 @@ def parse_boss_sticky_command(
 
 def is_boss_trigger(content: str, owo_prefix: str = OWO_PREFIX_DEFAULT) -> bool:
     """Accept `owo boss i` or this server's configured short OwO prefix."""
-    return is_owo_prefixed_command(content, owo_prefix, BOSS_TRIGGER_SUFFIXES)
+    return boss_command_kind(content, owo_prefix) == "inspection"
 
 
 def is_prefix_cooldown_trigger(
@@ -4597,8 +4592,8 @@ class BossGenerator(BossLockMixin, commands.Cog):
                         )
                         return
 
-                    if is_possible_owo_prefixed_command(message.content or "", BOSS_TRIGGER_SUFFIXES) and (
-                        is_boss_trigger(message.content, owo_prefix := await get_guild_owo_prefix(message.guild.id))
+                    if possible_boss_command(message.content or "") and (
+                        is_boss_trigger(message.content, await get_guild_owo_prefix(message.guild.id))
                     ):
                         if len(active_sessions) >= 256:
                             for cid, pending in list(active_sessions.items()):

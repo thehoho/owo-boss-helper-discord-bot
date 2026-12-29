@@ -1,3 +1,8 @@
+## v0.16.36-beta - Boss lock command boundaries
+
+- Block bare boss status requests and unknown arguments during locks, including `owoboss b` and multi-word requests. Only a complete first token of `i`, `t`, `ticket` or `tickets` selects a safe response, even with trailing arguments.
+- Share the matcher with the inspection and ticket readers. Keep one helper-owned AutoMod rule, existing sticky and expiry, and verified-card cleanup.
+
 ## v0.16.35-beta - Boss status argument hotfix
 
 - Block the reported `owoboss a` display form during locks, including configured-prefix equivalents. Inspection and ticket commands remain available. Existing locks refresh the helper-owned rule on recovery without resetting the sticky or expiry.

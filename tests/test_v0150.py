@@ -213,7 +213,7 @@ class NotificationSurfaceTests(unittest.IsolatedAsyncioTestCase):
                 await bot.close()
 
     def test_release_version(self) -> None:
-        self.assertEqual(BOT_VERSION, "0.16.35-beta")
+        self.assertEqual(BOT_VERSION, "0.16.36-beta")
 
 
 if __name__ == "__main__":
