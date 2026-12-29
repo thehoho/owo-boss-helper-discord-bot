@@ -1,3 +1,8 @@
+## v0.16.34-beta - Inspection during boss locks
+
+- Keep inspection and its three-page blueprint reader available. Only exact status commands are blocked and only verified current status cards are removed.
+- Maintain a single unpinned blueprint in the configured boss channel with relative expiry and live HP. Recover missing notices and retire old helper rules safely.
+
 ## v0.16.33-beta - Defeat counts and all-time hitters
 
 - Keep confirmed wins when a pre-defeat status card is edited later. Attribute results to their Pacific event date, including encounters spanning reset.
