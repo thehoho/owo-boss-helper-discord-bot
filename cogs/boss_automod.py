@@ -24,7 +24,9 @@ def display_pattern(prefix):
     if not prefix:
         raise ValueError("Invalid display prefix")
     literal = "".join("\\" + c if c in ".$?+*" else c for c in prefix)
-    return rf"(?i)^\s*(?:owo|{literal})\s*boss\s*$"
+    # Only the bare command and a separate "a" are confirmed status requests.
+    # Keep this an anchored allowlist of blocked forms (Discord's Rust regex).
+    return rf"(?i)^\s*(?:owo|{literal})\s*boss(?:\s+a)?\s*$"
 
 
 def rule_issue(rule, record, creator_id):

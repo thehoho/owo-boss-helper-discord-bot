@@ -1,3 +1,7 @@
+## v0.16.35-beta - Boss status argument hotfix
+
+- Block the reported `owoboss a` display form during locks, including configured-prefix equivalents. Inspection and ticket commands remain available. Existing locks refresh the helper-owned rule on recovery without resetting the sticky or expiry.
+
 ## v0.16.34-beta - Inspection during boss locks
 
 - Keep inspection and its three-page blueprint reader available. Only exact status commands are blocked and only verified current status cards are removed.
