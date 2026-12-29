@@ -35,11 +35,11 @@ from .helper_prefix import (
     helper_command,
 )
 from .message_utils import safe_reply
+from .boss_commands import boss_command_kind, possible_boss_command
 from .owo_prefix import (
     OWO_PREFIX_DEFAULT,
     get_guild_owo_prefix,
     is_owo_prefixed_command,
-    is_possible_owo_prefixed_command,
     owo_command,
 )
 from .ui_emojis import ensure_ui_emojis, ui_emoji_button, ui_emoji_text
@@ -76,16 +76,6 @@ TICKET_NICKNAME_MARKERS = {
 TICKET_NICKNAME_RE = re.compile(
     r"\s*·\s*(?:(?:🎟|▫)\ufe0f?){3}\s*$"
 )
-
-TICKET_COMMAND_SUFFIXES = {"bosst", "bossticket", "bosstickets"}
-TICKET_COMMANDS = {
-    "owobosst",
-    "owobossticket",
-    "owobosstickets",
-    "wbosst",
-    "wbossticket",
-    "wbosstickets",
-}
 
 TICKET_LIST_COMMANDS = {
     "hbosslist",
@@ -283,11 +273,9 @@ def normalize_ticket_command(content: str) -> str:
 
 
 def is_ticket_command(content: str, owo_prefix: str = OWO_PREFIX_DEFAULT) -> bool:
-    normalized = normalize_ticket_command(content)
-    return (
-        normalized in TICKET_COMMANDS
-        or is_owo_prefixed_command(content, owo_prefix, TICKET_COMMAND_SUFFIXES)
-    )
+    # Keep the tracker's historical w alias, independent of the AutoMod prefix.
+    return (boss_command_kind(content, owo_prefix) == "tickets"
+            or (owo_prefix != OWO_PREFIX_DEFAULT and boss_command_kind(content, OWO_PREFIX_DEFAULT) == "tickets"))
 
 
 def is_ticket_list_command(
@@ -4514,7 +4502,7 @@ class TicketTracker(commands.Cog):
                 return
             if (
                 message.author.id != control.user_id
-                or not is_possible_owo_prefixed_command(message.content or "", TICKET_COMMAND_SUFFIXES)
+                or not is_ticket_command(message.content or "", await get_guild_owo_prefix(payload.guild_id))
             ):
                 self.reaction_controls.pop(key, None)
                 return
@@ -4597,7 +4585,7 @@ class TicketTracker(commands.Cog):
                 if is_ticket_list_command(message.content or "", helper_prefix):
                     await self.send_ticket_list(message)
                     return
-                if not is_possible_owo_prefixed_command(message.content or "", TICKET_COMMAND_SUFFIXES):
+                if not possible_boss_command(message.content or ""):
                     return
                 owo_prefix = await get_guild_owo_prefix(message.guild.id)
                 if is_ticket_command(message.content or "", owo_prefix):

@@ -127,8 +127,8 @@ class GuildSandbox(unittest.IsolatedAsyncioTestCase):
             rule = re.compile(display_pattern(prefix))
             for ok in ("OwObOss", "owo boss", prefix+"boss", prefix+"  BOSS  ", " \tOwO   boss "):
                 self.assertTrue(rule.fullmatch(ok))
-            for bad in ("boss", "owo boss fight", "owo boss t", "please owo boss", "xboss", "h boss lock",
-                        "owo boss i", "owobossi", prefix+" BOSS I", prefix+"bossi", prefix+"boss t", prefix+"boss inventory"):
+            for bad in ("boss", "owo boss t", "please owo boss", "xboss", "h boss lock",
+                        "owo boss i", "owobossi", prefix+" BOSS I", prefix+"bossi", prefix+"boss t", prefix+"boss tickets"):
                 self.assertFalse(rule.fullmatch(bad))
         self.mock_rules()
         self.config["boss_lock"] = self.expiry
@@ -146,25 +146,25 @@ class GuildSandbox(unittest.IsolatedAsyncioTestCase):
         staff.delete.assert_not_called()
         self.assertNotIn("helper_rule", self.config)
 
-    def test_standalone_status_argument_only(self):
+    def test_default_status_except_safe_first_token(self):
         for prefix in ("w", "o", "g", "a.b", "+", "?!"):
             pattern = re.compile(display_pattern(prefix))
             for p in ("owo", prefix):
                 for base in (p+"boss", p.upper()+"  BoSs"):
-                    for suffix in ("", " a", "\tA  "):
+                    for suffix in ("", " a", "\tA  ", " b", " random", " xyz", " fight", " a?", " a i",
+                                   " a second time", " info", " inspect", " inventory", " ticketed", " i!"):
                         self.assertIsNotNone(pattern.search("  "+base+suffix))
-                    for suffix in ("a", " i", "i", " info", " inspect", " inventory", " t", " ticket",
-                                   " attack", " all", " a i", " a?", " a second time", " aa"):
+                    for suffix in ("a", " i", "i", " i extra", " t extra", " t", " ticket", " tickets test"):
                         self.assertIsNone(pattern.search(base+suffix))
                     self.assertIsNone(pattern.search("please use "+base+" a"))
         self.assertIsNone(re.search(display_pattern("w"), "gboss a"))
 
-    async def test_v034_upgrade_preserves_lock_sticky_and_foreign_rules(self):
+    async def test_v035_upgrade_preserves_lock_sticky_and_foreign_rules(self):
         self.mock_rules()
         channel = self.sticky_setup()
         with patch.dict("os.environ", BOSS_AUTOMOD_GUILDS="1"), patch(
                 "cogs.boss_automod.get_guild_owo_prefix", return_value="w"):
-            with patch("cogs.boss_automod.display_pattern", return_value=r"(?i)^\s*(?:owo|w)\s*boss\s*$"):
+            with patch("cogs.boss_automod.display_pattern", return_value=r"(?i)^\s*(?:owo|w)\s*boss(?:\s+a)?\s*$"):
                 await self.cog.enable_rule(self.guild, self.config, self.expiry)
             old, = self.rules
             staff = NS(id=48, creator_id=21, name=old.name, trigger=old.trigger, delete=AsyncMock())
@@ -183,7 +183,7 @@ class GuildSandbox(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_argument_fallback_only_removes_verified_owo_response(self):
         self.config["boss_lock"] = self.expiry
-        self.msg.content = "owoboss a"
+        self.msg.content = "owoboss b anything"
         await self.cog.on_message(self.msg)
         self.assertNotIn(self.msg.id, self.messages)
         await self.cog.observe_display(1, 10, 111, self.card(mid=111))
@@ -192,6 +192,22 @@ class GuildSandbox(unittest.IsolatedAsyncioTestCase):
         self.fetch.side_effect = lambda *args: dict(self.card(mid=112), content="## Lvl 30 Epic Pig\n### Staff **Wear:** worn")
         await self.cog.observe_display(1, 10, 112, self.card(mid=112))
         self.assertNotIn(112, self.messages)
+
+    async def test_upgrade_leaves_changed_rule_alone_without_creating_a_duplicate(self):
+        self.mock_rules()
+        self.sticky_setup()
+        with patch.dict("os.environ", BOSS_AUTOMOD_GUILDS="1"), patch(
+                "cogs.boss_automod.get_guild_owo_prefix", return_value="w"):
+            with patch("cogs.boss_automod.display_pattern", return_value=r"(?i)^\s*(?:owo|w)\s*boss(?:\s+a)?\s*$"):
+                await self.cog.enable_rule(self.guild, self.config, self.expiry)
+            original, = self.rules
+            original.trigger.regex_patterns = ["changed-by-staff"]
+            self.cog.queue_reconciliation(self.guild, self.config, self.expiry)
+            await asyncio.gather(*self.cog._recovery_tasks)
+            original.delete.assert_not_called()
+            self.guild.create_automod_rule.assert_awaited_once()
+            self.assertFalse(self.config["helper_rule"].get("verified"))
+            self.assertTrue(locked(self.config))
 
     async def test_rule_readback_rejects_drift_and_disabled_rules(self):
         self.mock_rules()
@@ -612,7 +628,7 @@ class GuildSandbox(unittest.IsolatedAsyncioTestCase):
 
     async def test_configured_inventory_trigger_and_create(self):
         self.config["boss_lock"] = self.expiry
-        self.msg.content = "? boss i"
+        self.msg.content = "? boss i extra"
         with patch.dict(bg.active_sessions, {}), patch.object(bg, "get_guild_owo_prefix", return_value="?"):
             await self.cog.on_message(self.msg)
             self.assertEqual(bg.active_sessions[10].expiry, self.expiry)
