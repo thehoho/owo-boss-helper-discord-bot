@@ -35,6 +35,14 @@ AutoMod blocks only the whole display command: `owo boss`, `owo boss i` and the 
 - Handles two or more touching HP digits, including three-digit groups such as `444` and `744`, and validates suspicious readings.
 - Uses current Bleeding Gaze blueprint ordering with Weapon Cost last.
 
+### Boss leaderboards
+
+Open `h top` or `/boss-leaderboard` to switch rankings.
+
+- Daily defeats use the Pacific date of the kill, even for a boss that appeared before reset. A later edit of an older active card cannot cancel a confirmed win.
+- **This server · Daily top hitters** adds up recorded damage and tickets for the day. **This server · All-time one-ticket hits** ranks each player once by their highest single recorded hit, with 20 players per page.
+- **Global · All-time one-ticket hits** shows the top 20 individual hits, including repeat players, with server, player and battle link. The helper stores resolved account names separately from ticket tracking. If a name is unavailable, it uses the Discord user ID. An expired log does not remove a recorded score.
+
 ### Guild-boss tracking
 
 - Detects newly appeared guild bosses.

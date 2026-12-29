@@ -1167,8 +1167,13 @@ def should_reactivate_completed_boss(
     message_id: int,
     now: int | None = None,
 ) -> bool:
-    """Allow only a newer authoritative active card to repair completed state."""
+    """An edit to a pre-outcome card cannot disprove a completed encounter."""
     last_source_message_id = int(config.get("last_source_message_id") or 0)
+    # Multiple status cards exist for one boss. A higher snowflake than the
+    # winning card can still predate the kill. Never use the edit timestamp.
+    completed_at = int(config.get("last_outcome_event_time") or config.get("last_detected_at") or 0)
+    if completed_at and int(discord.utils.snowflake_time(message_id).timestamp()) <= completed_at:
+        return False
     return bool(
         message_id > last_source_message_id
         and is_explicit_active_boss_status(data, now)
@@ -1245,6 +1250,26 @@ def is_authoritative_boss_outcome_source(
     )
 
 
+def adjust_boss_report(config: dict[str, Any], cycle: str, outcome: str, delta: int) -> None:
+    """Apply a confirmed result or reversal to the event's Pacific day."""
+    if cycle == config.get("boss_report_cycle"):
+        field = f"boss_report_{outcome}"
+        config[field] = max(0, int(config.get(field) or 0) + delta)
+        return
+
+    latest = config.get("boss_report_latest")
+    pending = config.get("boss_report_pending") or []
+    for report in [latest, *pending]:
+        if isinstance(report, dict) and report.get("cycle") == cycle:
+            report[outcome] = max(0, int(report.get(outcome) or 0) + delta)
+    if outcome == "defeated":
+        history = config.setdefault("boss_win_history", {})
+        if isinstance(latest, dict) and latest.get("cycle") == cycle:
+            history[cycle] = latest["defeated"]
+        else:
+            history[cycle] = max(0, int(history.get(cycle) or 0) + delta)
+
+
 def repair_false_completed_boss_state(config: dict[str, Any]) -> None:
     """Remove one proven-false outcome and its dedup/report side effects."""
     previous_result = str(config.get("last_result") or "")
@@ -1259,19 +1284,7 @@ def repair_false_completed_boss_state(config: dict[str, Any]) -> None:
         event_cycle = current_boss_report_cycle(
             datetime.fromtimestamp(event_time, tz=PACIFIC)
         )
-        current_key = f"boss_report_{false_outcome}"
-        if str(config.get("boss_report_cycle") or "") == event_cycle:
-            config[current_key] = max(0, int(config.get(current_key) or 0) - 1)
-        else:
-            latest = config.get("boss_report_latest")
-            if (
-                isinstance(latest, dict)
-                and str(latest.get("cycle") or "") == event_cycle
-            ):
-                latest[false_outcome] = max(
-                    0,
-                    int(latest.get(false_outcome) or 0) - 1,
-                )
+        adjust_boss_report(config, event_cycle, false_outcome, -1)
 
     for key in (
         "last_boss_key",
@@ -1667,7 +1680,8 @@ async def process_boss_page(
 BOSS_BOARD_OPTIONS = (
     ("daily", "Global · Bosses defeated today"),
     ("lifetime", "Global · Lifetime defeats"),
-    ("server", "This server · Top hitters"),
+    ("server", "This server · Daily top hitters"),
+    ("server_all", "This server · All-time one-ticket hits"),
     ("hit_day", "Global · Daily one-ticket hits"),
     ("hit_all", "Global · All-time one-ticket hits"),
 )
@@ -1682,7 +1696,7 @@ def boss_board_name(guild: discord.Guild) -> str:
 class BossLeaderboardControl(
     discord.ui.DynamicItem,
     template=r"bossboard:v1:(?P<owner>\d{1,22}):(?P<today>[01]):"
-             r"(?P<board>daily|lifetime|server|hit_day|hit_all):(?P<page>\d{1,8}):"
+             r"(?P<board>daily|lifetime|server|server_all|hit_day|hit_all):(?P<page>\d{1,8}):"
              r"(?P<action>select|prev|next|label)",
 ):
     @classmethod
@@ -3247,10 +3261,11 @@ class BossGenerator(BossLockMixin, commands.Cog):
         title = dict(BOSS_BOARD_OPTIONS)[board]
         if board == "daily" and not today:
             title = "Global · Bosses defeated yesterday"
-        if board == "server":
+        if board in {"server", "server_all"}:
             guild = self.bot.get_guild(guild_id)
             if guild is not None:
-                title = f"{boss_board_name(guild)} · Top hitters"
+                label = "Top hitters" if board == "server" else "Best one-ticket hit per player"
+                title = f"{boss_board_name(guild)} · {label}"
         embed = discord.Embed(title=title, color=0x5865F2)
         lines = []
         pages = 1
@@ -3282,9 +3297,11 @@ class BossGenerator(BossLockMixin, commands.Cog):
             lines = lines[start:start + BOSS_BOARD_PAGE_SIZE]
         elif not lines:
             page = 0
-        period = "All time" if board in {"lifetime", "hit_all"} else f"{cycle} · Pacific"
+        period = "All time" if board in {"lifetime", "hit_all", "server_all"} else f"{cycle} · Pacific"
         heading = {
             "server": f"`{'#':>3}` `{'Damage':>10}` `{'Tix':>3}` **Player**",
+            "server_all": f"`{'#':>3}` `{'Damage':>10}` **Player · Log**",
+            "hit_all": f"`{'#':>3}` `{'Damage':>10}` **Server · Player · Log**",
             "daily": "` #  Defeated`  **Server**",
             "lifetime": "` #  Defeated`  **Server**",
         }.get(board, f"`{'#':>3}` `{'Damage':>10}` **Server**")
@@ -3433,8 +3450,6 @@ class BossGenerator(BossLockMixin, commands.Cog):
                 await self.retry_pending_boss_reports(guild_id, config)
             return
 
-        if config.get("boss_report_channel_id"):
-            await self.retry_pending_boss_reports(guild_id, config)
         defeated = int(config.get("boss_report_defeated") or 0)
         escaped = int(config.get("boss_report_escaped") or 0)
         config["boss_report_latest"] = {
@@ -3447,7 +3462,11 @@ class BossGenerator(BossLockMixin, commands.Cog):
             history[previous] = defeated
         for old_cycle in sorted(history)[:-14]:
             del history[old_cycle]
+        # Advance before any Discord I/O: an arriving result must not be
+        # overwritten when a concurrent report finishes sending.
+        self.ensure_boss_report_cycle(config, target)
         if config.get("boss_report_channel_id"):
+            await self.retry_pending_boss_reports(guild_id, config)
             sent = await self.send_boss_daily_report(
                 guild_id,
                 previous,
@@ -3461,7 +3480,6 @@ class BossGenerator(BossLockMixin, commands.Cog):
                     defeated,
                     escaped,
                 )
-        self.ensure_boss_report_cycle(config, target)
         await self.persist_config()
 
     async def rollover_all_boss_reports(self) -> None:
@@ -3484,13 +3502,18 @@ class BossGenerator(BossLockMixin, commands.Cog):
         except Exception:
             logger.exception("Daily boss report loop stopped unexpectedly")
 
-    async def record_boss_report_outcome(self, guild_id: int, outcome: str) -> None:
+    async def record_boss_report_outcome(self, guild_id: int, outcome: str, event_time: int) -> None:
         if outcome not in {"defeated", "escaped"}:
             return
-        await self.rollover_boss_report(guild_id)
         config = self.cooldown_config.setdefault(str(guild_id), {})
-        key = f"boss_report_{outcome}"
-        config[key] = int(config.get(key) or 0) + 1
+        cycle = current_boss_report_cycle(datetime.fromtimestamp(event_time, tz=PACIFIC))
+        if config.get("boss_report_cycle") == cycle:
+            # If the event just beat midnight, credit it before the report is sent.
+            adjust_boss_report(config, cycle, outcome, 1)
+            await self.rollover_boss_report(guild_id)
+        else:
+            await self.rollover_boss_report(guild_id)
+            adjust_boss_report(config, cycle, outcome, 1)
         await self.persist_config()
 
     async def persist_config(self):
@@ -5140,7 +5163,7 @@ class BossGenerator(BossLockMixin, commands.Cog):
                         guild_id,
                         effective_boss_key,
                     )
-            await self.record_boss_report_outcome(guild_id, "defeated")
+            await self.record_boss_report_outcome(guild_id, "defeated", event_time)
             await self.clear_boss_decision_message(guild_id)
             await self.send_boss_outcome_marker(guild_id, "defeated")
             await self.send_cooldown_started_message(guild_id)
@@ -5229,7 +5252,7 @@ class BossGenerator(BossLockMixin, commands.Cog):
                         guild_id,
                         effective_boss_key,
                     )
-            await self.record_boss_report_outcome(guild_id, "escaped")
+            await self.record_boss_report_outcome(guild_id, "escaped", event_time)
             await self.clear_boss_decision_message(guild_id)
             await self.send_boss_outcome_marker(guild_id, "escaped")
             await self.send_escape_ready_message(guild_id)

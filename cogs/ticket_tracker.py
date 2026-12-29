@@ -826,6 +826,16 @@ class TicketStore:
                 "CREATE INDEX IF NOT EXISTS idx_boss_hit_damage ON boss_hit_records(damage DESC)"
             )
             connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_boss_personal_best
+                ON boss_hit_records(guild_id, user_id, damage DESC, battle_uuid) WHERE damage>0
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS boss_hitter_names (
+                    guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, username TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, user_id)
+                )
+            """)
+            connection.execute("""
                 CREATE TABLE IF NOT EXISTS boss_mail_hit_links (
                     battle_uuid TEXT PRIMARY KEY, guild_id INTEGER NOT NULL,
                     user_id INTEGER NOT NULL, detected_at INTEGER NOT NULL
@@ -842,6 +852,14 @@ class TicketStore:
     def run_hit_query(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
         with self._connect() as connection:
             return connection.execute(sql, args).fetchall()
+
+    def save_hitter_names(self, names: list[tuple[int, int, str]]) -> None:
+        with self._connect() as connection:
+            connection.executemany(
+                """INSERT INTO boss_hitter_names (guild_id, user_id, username) VALUES (?, ?, ?)
+                   ON CONFLICT(guild_id, user_id) DO UPDATE SET username=excluded.username""",
+                names,
+            )
 
     def save_final_boss_card_scores(self, guild_id: int, card_message_id: int, text: str, card_at: int) -> int:
         scores = extract_final_single_ticket_scores(text)
@@ -2632,6 +2650,7 @@ class TicketTracker(commands.Cog):
         self.startup_task: asyncio.Task[None] | None = None
         self.stale_cleanup_task: asyncio.Task[None] | None = None
         self.boss_damage_task: asyncio.Task[None] | None = None
+        self._name_slots = asyncio.Semaphore(3)
         self.mailbox_owners: dict[tuple[int, int], tuple[int, float]] = {}
         self.processed_responses: dict[tuple[int, int], float] = {}
         self.capture_tasks: dict[tuple[int, int], asyncio.Task[bool]] = {}
@@ -3050,11 +3069,49 @@ class TicketTracker(commands.Cog):
         )
         return f"<@{rows[0]['user_id']}> · {self.recorded_hit_text(rows[0])}" if rows else None
 
+    async def _all_time_players(self, rows: list[sqlite3.Row]) -> dict[tuple[int, int], str]:
+        """Resolve this page only. Never rely on a still-live OwO log or a ticket nickname."""
+        players = {}
+        updates = []
+
+        async def resolve(gid, uid, saved, account):
+            guild = self.bot.get_guild(gid)
+            user = (self.recent_member(gid, uid) or getattr(guild, "get_member", lambda _: None)(uid)
+                    or getattr(self.bot, "get_user", lambda _: None)(uid))
+            name = user.name if user else account or saved
+            fetch = getattr(self.bot, "fetch_user", None)
+            if not name and fetch:
+                try:
+                    async with self._name_slots:
+                        name = (await fetch(uid)).name
+                except (discord.HTTPException, OSError, asyncio.TimeoutError):
+                    pass
+            if name:
+                if name != saved:
+                    updates.append((gid, uid, name))
+                players[gid, uid] = "`" + name[:32].replace("`", "ˋ").replace("\n", " ") + "`"
+
+        identities = {(r["guild_id"], r["user_id"]): (r["saved_name"], r["account_username"]) for r in rows}
+        for gid, uid in identities:
+            players[gid, uid] = f"`User {uid}`"
+        try:
+            await asyncio.wait_for(asyncio.gather(*(
+                resolve(gid, uid, *names) for (gid, uid), names in identities.items()
+            )), timeout=2)
+        except asyncio.TimeoutError:
+            pass  # Keep resolved names and the stable Discord IDs for remaining rows.
+        if updates:
+            try:
+                await asyncio.to_thread(self.store.save_hitter_names, updates)
+            except sqlite3.Error:
+                logger.warning("Unable to cache boss hitter names", exc_info=True)
+        return players
+
     async def damage_leaderboard_page(
         self, board: str, cycle: str, guild_id: int, *, page: int = 0, limit: int = 20,
     ) -> tuple[list[str], int, int]:
         limit = max(1, min(limit, 20))
-        if board == "server":
+        if board in {"server", "server_all"}:
             page = max(0, page)
             sql = """WITH hits AS (
                        SELECT user_id, battle_uuid, damage, ROW_NUMBER() OVER (
@@ -3067,18 +3124,41 @@ class TicketTracker(commands.Cog):
                           COUNT(*) OVER () AS total_players
                    FROM hits GROUP BY user_id
                    ORDER BY damage DESC, user_id LIMIT ? OFFSET ?"""
+            args = (cycle, guild_id)
+            if board == "server_all":
+                sql = """WITH hits AS (
+                           SELECT guild_id, user_id, battle_uuid, damage, ROW_NUMBER() OVER (
+                               PARTITION BY user_id ORDER BY damage DESC, battle_uuid
+                           ) AS hit_rank
+                           FROM boss_hit_records WHERE guild_id=? AND damage>0
+                       ), best AS (
+                           SELECT *, COUNT(*) OVER () AS total_players FROM hits WHERE hit_rank=1
+                           ORDER BY damage DESC, user_id LIMIT ? OFFSET ?
+                       )
+                       SELECT b.*, n.username AS saved_name, s.account_username FROM best b
+                       LEFT JOIN boss_hitter_names n USING(guild_id, user_id)
+                       LEFT JOIN ticket_status s USING(guild_id, user_id)
+                       ORDER BY b.damage DESC, b.user_id"""
+                args = (guild_id,)
             rows = await asyncio.to_thread(
-                self.store.run_hit_query, sql, (cycle, guild_id, limit, page * limit),
+                self.store.run_hit_query, sql, (*args, limit, page * limit),
             )
             if not rows and page:
-                rows = await asyncio.to_thread(self.store.run_hit_query, sql, (cycle, guild_id, limit, 0))
+                rows = await asyncio.to_thread(self.store.run_hit_query, sql, (*args, limit, 0))
                 last_page = (int(rows[0]["total_players"]) - 1) // limit if rows else 0
                 if last_page:
                     rows = await asyncio.to_thread(
-                        self.store.run_hit_query, sql, (cycle, guild_id, limit, last_page * limit),
+                        self.store.run_hit_query, sql, (*args, limit, last_page * limit),
                     )
                 page = last_page if rows else 0
             pages = (int(rows[0]["total_players"]) + limit - 1) // limit if rows else 1
+            if board == "server_all":
+                players = await self._all_time_players(rows)
+                return [
+                    f"`{rank:>3}` `{row['damage']:>10,}` {players[guild_id, row['user_id']]} "
+                    f"{self.hit_log_icon(row['battle_uuid'])}"
+                    for rank, row in enumerate(rows, page * limit + 1)
+                ], page, pages
             guild = self.bot.get_guild(guild_id)
             lines = []
             for rank, row in enumerate(rows, page * limit + 1):
@@ -3101,17 +3181,27 @@ class TicketTracker(commands.Cog):
         day = cycle if board == "hit_day" else None
         rows = await asyncio.to_thread(
             self.store.run_hit_query,
-            f"""SELECT guild_id, damage, battle_uuid FROM boss_hit_records
+            f"""WITH top_hits AS (
+                SELECT guild_id, user_id, damage, battle_uuid FROM boss_hit_records
                 WHERE damage>0 AND guild_id IN ({placeholders})
                   {"AND cycle=?" if day else ""}
-                ORDER BY damage DESC, battle_uuid LIMIT ?""",
+                ORDER BY damage DESC, battle_uuid LIMIT ?)
+                SELECT h.*, n.username AS saved_name, s.account_username FROM top_hits h
+                LEFT JOIN boss_hitter_names n USING(guild_id, user_id)
+                LEFT JOIN ticket_status s USING(guild_id, user_id)
+                ORDER BY h.damage DESC, h.battle_uuid""",
             (*active_ids, *((day,) if day else ()), limit),
         )
+        players = await self._all_time_players(rows) if board == "hit_all" else {}
         lines = []
         for rank, row in enumerate(rows, 1):
             guild = self.bot.get_guild(row["guild_id"])
             if guild is not None:
                 name = discord.utils.escape_markdown(guild.name.replace("\n", " "))[:60].rstrip("\\")
+                if board == "hit_all":
+                    # Leave space for all 20 names and log URLs in one embed.
+                    short = name.encode("utf-16-le")[:84].decode("utf-16-le", "ignore").rstrip("\\")
+                    name = short + " · " + players[row["guild_id"], row["user_id"]]
                 lines.append(
                     f"`{rank:>3}` `{row['damage']:>10,}` {name} {self.hit_log_icon(row['battle_uuid'])}"
                 )
